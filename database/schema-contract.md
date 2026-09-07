@@ -182,6 +182,11 @@ Stores hashed private-meet share tokens. Raw tokens are returned only when a hos
 
 Account moderation statuses are `active`, `warned`, `suspended`, and `banned`.
 
+### Account management RPCs
+
+- `export_my_account_data()` returns the authenticated user's export bundle.
+- `delete_my_account()` permanently deletes the authenticated user's account and owned data.
+
 ## RPCs Used By App Code
 
 - `accept_friend_request(p_request_id)`

@@ -11,6 +11,8 @@ This document describes the current product behavior and technical boundaries of
 - Missing profile and membership records are created by the profile-readiness helpers.
 - The root layout waits for authentication, account hydration, map bootstrap, and the initial current-user marker before removing the startup overlay.
 - Signed-out users can view the map, but create/profile tabs are gated.
+- Password recovery starts from the sign-in screen and completes through the `reset-password` route using Supabase Auth recovery sessions.
+- Account settings provide data export, permanent account deletion, and links to the Terms and Privacy screens.
 
 ### Map
 

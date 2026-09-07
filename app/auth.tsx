@@ -191,6 +191,14 @@ export default function AuthScreen() {
             <Text style={styles.authSubmitText}>{isSignUp ? "Create account" : "Sign in"}</Text>
           )}
         </Pressable>
+        {!isSignUp ? (
+          <Pressable
+            onPress={() => router.push({ pathname: "/reset-password", params: { returnTo: "/auth" } })}
+            style={{ alignItems: "center", padding: 12 }}
+          >
+            <Text style={styles.authMessage}>Forgot password?</Text>
+          </Pressable>
+        ) : null}
       </View>
     </KeyboardAvoidingView>
   );

@@ -597,6 +597,8 @@ function RootLayoutInner() {
           <Tabs.Screen name="auth" options={{ href: null, title: "Sign In" }} />
           <Tabs.Screen name="admin" options={{ href: null, title: "Moderation" }} />
           <Tabs.Screen name="appeal" options={{ href: null, title: "Appeal" }} />
+          <Tabs.Screen name="reset-password" options={{ href: null, title: "Reset Password" }} />
+          <Tabs.Screen name="legal" options={{ href: null, title: "Legal" }} />
 
           <Tabs.Screen
             name="profile"

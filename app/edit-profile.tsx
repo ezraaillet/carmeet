@@ -8,6 +8,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Share,
   Text,
   TextInput,
   View,
@@ -111,6 +112,7 @@ export default function EditProfileScreen() {
   const [loadingLocal, setLoadingLocal] = useState(true);
   const [saving, setSaving] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [accountActionLoading, setAccountActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const initials = useMemo(() => {
@@ -456,6 +458,48 @@ export default function EditProfileScreen() {
     }
 
     router.replace("/map");
+  }
+
+  async function exportAccountData() {
+    setAccountActionLoading(true);
+    const { data, error: exportError } = await supabase.rpc("export_my_account_data");
+    setAccountActionLoading(false);
+    if (exportError || !data) {
+      Alert.alert("Could not export data", exportError?.message ?? "Try again.");
+      return;
+    }
+    await Share.share({
+      title: "Cruizr account data export",
+      message: JSON.stringify(data, null, 2),
+    });
+  }
+
+  function confirmDeleteAccount() {
+    Alert.alert(
+      "Delete account permanently?",
+      "This removes your profile, cars, meets, friendships, reports, and account data. This cannot be undone.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete account",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              setAccountActionLoading(true);
+              const { error: deleteError } = await supabase.rpc("delete_my_account");
+              if (deleteError) {
+                setAccountActionLoading(false);
+                Alert.alert("Could not delete account", deleteError.message);
+                return;
+              }
+              await supabase.auth.signOut();
+              setAccountActionLoading(false);
+              router.replace("/auth");
+            })();
+          },
+        },
+      ],
+    );
   }
 
   const profilePreview = [
@@ -898,8 +942,34 @@ export default function EditProfileScreen() {
               {email ?? "No email available"}
             </Text>
           </View>
+          <Pressable
+            onPress={() => router.push({ pathname: "/legal", params: { document: "privacy", returnTo: "/edit-profile" } })}
+            style={s.secondaryBtn}
+          >
+            <Text style={s.secondaryBtnText}>Privacy policy</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push({ pathname: "/legal", params: { document: "terms", returnTo: "/edit-profile" } })}
+            style={s.secondaryBtn}
+          >
+            <Text style={s.secondaryBtnText}>Terms of service</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => void exportAccountData()}
+            disabled={accountActionLoading}
+            style={s.secondaryBtn}
+          >
+            <Text style={s.secondaryBtnText}>Export my data</Text>
+          </Pressable>
         </View>
         <View style={s.signOutWrap}>
+          <Pressable
+            onPress={confirmDeleteAccount}
+            disabled={accountActionLoading || signingOut}
+            style={[s.signOutButton, { backgroundColor: "#7f1d1d" }, accountActionLoading && { opacity: 0.7 }]}
+          >
+            <Text style={s.signOutButtonText}>Delete account</Text>
+          </Pressable>
           <Pressable
             onPress={handleSignOut}
             disabled={signingOut}
