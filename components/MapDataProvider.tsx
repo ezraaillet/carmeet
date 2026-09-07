@@ -223,7 +223,11 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
     const meetColumns =
       "id, title, description, cover_image_url, location_name, address, latitude, longitude, start_time, end_time, created_by, is_public, max_attendees, status, created_at, updated_at";
 
-    const [{ data: membershipRows, error: membershipError }, baseMeets] = await Promise.all([
+    const [
+      { data: membershipRows, error: membershipError },
+      baseMeets,
+      { data: invitationRows, error: invitationError },
+    ] = await Promise.all([
       supabase
         .from("meet_attendees")
         .select("id, meet_id, user_id, status, created_at, updated_at")
@@ -235,12 +239,18 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
           .or(`is_public.eq.true,created_by.eq.${uid}`)
           .order("start_time", { ascending: true })
           .limit(100);
-        if (error) throw error;
-        return (data ?? []) as Meet[];
-      })(),
+         if (error) throw error;
+         return (data ?? []) as Meet[];
+       })(),
+      supabase
+        .from("meet_invitations")
+        .select("meet_id")
+        .eq("invitee_id", uid)
+        .in("status", ["pending", "accepted"]),
     ]);
 
     if (membershipError) throw membershipError;
+    if (invitationError) throw invitationError;
 
     const myMemberships = (membershipRows ?? []) as MeetAttendance[];
     const myMeetAttendance = myMemberships.reduce<Record<string, string>>((acc, row) => {
@@ -248,16 +258,20 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
       return acc;
     }, {});
 
-    const meetIdsFromMembership = Array.from(
-      new Set(myMemberships.map((row) => row.meet_id).filter(Boolean))
+    const meetIdsFromMembership = myMemberships.map((row) => row.meet_id).filter(Boolean);
+    const meetIdsFromInvitations = (invitationRows ?? [])
+      .map((row) => row.meet_id)
+      .filter(Boolean);
+    const accessibleExtraMeetIds = Array.from(
+      new Set([...meetIdsFromMembership, ...meetIdsFromInvitations]),
     );
 
     let extraMeets: Meet[] = [];
-    if (meetIdsFromMembership.length > 0) {
+    if (accessibleExtraMeetIds.length > 0) {
       const { data, error } = await supabase
         .from("meets")
         .select(meetColumns)
-        .in("id", meetIdsFromMembership);
+        .in("id", accessibleExtraMeetIds);
       if (error) throw error;
       extraMeets = (data ?? []) as Meet[];
     }

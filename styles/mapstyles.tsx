@@ -1070,6 +1070,28 @@ const mapStyles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
   },
+  meetAttendeeApproveButton: {
+    borderRadius: 7,
+    backgroundColor: colors.primary,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  meetAttendeeApproveText: {
+    color: "#111",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  meetAttendeeRemoveButton: {
+    borderRadius: 7,
+    backgroundColor: "#3a3a3a",
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+  },
+  meetAttendeeRemoveText: {
+    color: "#fff",
+    fontSize: 11,
+    fontWeight: "800",
+  },
   meetAttendeesStateBlock: {
     minHeight: 112,
     alignItems: "center",

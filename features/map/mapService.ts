@@ -97,3 +97,37 @@ export async function submitContentReport(args: {
     p_details: args.details?.trim() || null,
   });
 }
+
+export async function createMeetInviteLink(meetId: string) {
+  return supabase.rpc("create_meet_invite_link", { p_meet_id: meetId });
+}
+
+export async function createMeetInvitation(meetId: string, inviteeId: string) {
+  return supabase.rpc("create_meet_invitation", {
+    p_meet_id: meetId,
+    p_invitee_id: inviteeId,
+  });
+}
+
+export async function approveMeetAttendee(
+  meetId: string,
+  userId: string,
+  status: "going" | "interested" = "going",
+) {
+  return supabase.rpc("approve_meet_attendee", {
+    p_meet_id: meetId,
+    p_user_id: userId,
+    p_status: status,
+  });
+}
+
+export async function removeMeetAttendee(meetId: string, userId: string) {
+  return supabase.rpc("remove_meet_attendee", {
+    p_meet_id: meetId,
+    p_user_id: userId,
+  });
+}
+
+export async function redeemMeetInviteLink(token: string) {
+  return supabase.rpc("redeem_meet_invite_link", { p_token: token });
+}

@@ -12,6 +12,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -59,6 +60,11 @@ import {
   blockUser,
   unblockUser,
   submitContentReport,
+  createMeetInviteLink,
+  createMeetInvitation,
+  approveMeetAttendee,
+  removeMeetAttendee,
+  redeemMeetInviteLink,
   upsertLocation,
 } from "@/features/map/mapService";
 import {
@@ -109,7 +115,7 @@ type MeetMarkerItem = ReturnType<typeof useMapData>["meets"][number] & {
   longitude: number;
 };
 
-type MeetAttendeeListStatus = "going" | "interested";
+type MeetAttendeeListStatus = "pending" | "going" | "interested";
 
 type MeetAttendeeListItem = {
   userId: string;
@@ -492,6 +498,7 @@ export default function MapScreen() {
   const params = useLocalSearchParams<{
     focusMeetId?: string;
     focusUserId?: string;
+    inviteToken?: string;
     latitude?: string;
     longitude?: string;
   }>();
@@ -584,6 +591,9 @@ export default function MapScreen() {
   const [reportReason, setReportReason] = useState<ReportReason>("harassment");
   const [reportDetails, setReportDetails] = useState("");
   const [reportSubmitting, setReportSubmitting] = useState(false);
+  const [inviteLinkLoading, setInviteLinkLoading] = useState(false);
+  const [inviteFriendsOpen, setInviteFriendsOpen] = useState(false);
+  const [inviteFriendId, setInviteFriendId] = useState<string | null>(null);
   const [showMeetPins, setShowMeetPins] = useState(true);
   const [clusterMarkerRedrawVersion, setClusterMarkerRedrawVersion] =
     useState(0);
@@ -1372,6 +1382,9 @@ export default function MapScreen() {
     () => meetAttendees.filter((attendee) => attendee.status === attendeeListTab),
     [attendeeListTab, meetAttendees],
   );
+  const pendingMeetAttendeeCount = meetAttendees.filter(
+    (attendee) => attendee.status === "pending",
+  ).length;
   const filteredMeetMarkers = useMemo(() => {
     const normalized = meetSearchQuery.trim().toLowerCase();
     if (!normalized) return meetMarkers;
@@ -1525,12 +1538,11 @@ export default function MapScreen() {
       setAttendeeListError(null);
 
       try {
-        const { data: attendanceRows, error: attendanceError } = await supabase
-          .from("meet_attendees")
-          .select("user_id, status, updated_at")
-          .eq("meet_id", meetId)
-          .in("status", ["going", "interested"])
-          .order("updated_at", { ascending: false });
+          const { data: attendanceRows, error: attendanceError } = await supabase
+            .from("meet_attendees")
+            .select("user_id, status, updated_at")
+            .eq("meet_id", meetId)
+            .order("updated_at", { ascending: false });
 
         if (attendanceError) throw attendanceError;
 
@@ -1541,7 +1553,9 @@ export default function MapScreen() {
             updated_at: string | null;
           } =>
             Boolean(row.user_id) &&
-            (row.status === "going" || row.status === "interested"),
+            (row.status === "pending" ||
+              row.status === "going" ||
+              row.status === "interested"),
         );
         const attendeeUserIds = Array.from(
           new Set(validAttendanceRows.map((row) => row.user_id)),
@@ -1667,6 +1681,93 @@ export default function MapScreen() {
       void loadMeetAttendees(selectedMeet.id);
     },
     [loadMeetAttendees, selectedMeet],
+  );
+
+  const sharePrivateMeetInvite = useCallback(async () => {
+    if (!selectedMeet || !isSelectedMeetOwner || selectedMeet.is_public) return;
+
+    setInviteLinkLoading(true);
+    try {
+      const { data, error } = await createMeetInviteLink(selectedMeet.id);
+      if (error || !data) {
+        Alert.alert("Could not create invite link", error?.message ?? "Try again.");
+        return;
+      }
+
+      await Share.share({
+        title: `Invite to ${selectedMeet.title}`,
+        message: `Join ${selectedMeet.title} on Cruizr: cruizr://map?inviteToken=${data}`,
+      });
+    } finally {
+      setInviteLinkLoading(false);
+    }
+  }, [isSelectedMeetOwner, selectedMeet]);
+
+  const inviteFriendToMeet = useCallback(
+    async (friendId: string) => {
+      if (!selectedMeet || !isSelectedMeetOwner) return;
+      setInviteFriendId(friendId);
+      const { error } = await createMeetInvitation(selectedMeet.id, friendId);
+      setInviteFriendId(null);
+      if (error) {
+        Alert.alert("Could not send invitation", error.message);
+        return;
+      }
+      Alert.alert("Invitation sent", "Your friend can now request access to the private meet.");
+    },
+    [isSelectedMeetOwner, selectedMeet],
+  );
+
+  useEffect(() => {
+    const token = params.inviteToken;
+    if (typeof token !== "string" || token.length === 0) return;
+
+    void (async () => {
+      const { data: meetId, error } = await redeemMeetInviteLink(token);
+      if (error || !meetId) {
+        Alert.alert("Invite unavailable", error?.message ?? "This invite has expired.");
+        return;
+      }
+      await refreshMeets(effectiveMyUserId);
+      router.replace({ pathname: "/map", params: { focusMeetId: meetId } });
+    })();
+  }, [effectiveMyUserId, params.inviteToken, refreshMeets, router]);
+
+  const approveAttendee = useCallback(
+    async (userId: string) => {
+      if (!selectedMeet || !isSelectedMeetOwner) return;
+      const { error } = await approveMeetAttendee(selectedMeet.id, userId);
+      if (error) {
+        Alert.alert("Could not approve attendee", error.message);
+        return;
+      }
+      void loadMeetAttendees(selectedMeet.id);
+    },
+    [isSelectedMeetOwner, loadMeetAttendees, selectedMeet],
+  );
+
+  const removeAttendee = useCallback(
+    (userId: string) => {
+      if (!selectedMeet || !isSelectedMeetOwner) return;
+      Alert.alert("Remove attendee?", "They will no longer have access to this meet.", [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Remove",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              const { error } = await removeMeetAttendee(selectedMeet.id, userId);
+              if (error) {
+                Alert.alert("Could not remove attendee", error.message);
+                return;
+              }
+              void loadMeetAttendees(selectedMeet.id);
+            })();
+          },
+        },
+      ]);
+    },
+    [isSelectedMeetOwner, loadMeetAttendees, selectedMeet],
   );
   const handleGetDirections = useCallback(async () => {
     if (!selectedMeetHasCoordinates || !selectedMeet) return;
@@ -1985,6 +2086,56 @@ export default function MapScreen() {
                 )}
               </Pressable>
             </View>
+            {!selectedMeet.is_public ? (
+              <>
+                <Pressable
+                  onPress={() => setInviteFriendsOpen(true)}
+                  style={({ pressed }) => [
+                    {
+                      marginTop: 10,
+                      minHeight: 40,
+                      borderRadius: 9,
+                      backgroundColor: "#333",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexDirection: "row",
+                      gap: 7,
+                    },
+                    pressed && { opacity: 0.8 },
+                  ]}
+                >
+                  <MaterialCommunityIcons name="account-plus-outline" size={17} color="#fff" />
+                  <Text style={styles.meetOwnerSecondaryButtonText}>Invite friends</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void sharePrivateMeetInvite()}
+                  disabled={inviteLinkLoading}
+                  style={({ pressed }) => [
+                    {
+                      marginTop: 8,
+                      minHeight: 40,
+                      borderRadius: 9,
+                      backgroundColor: "#333",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexDirection: "row",
+                      gap: 7,
+                      opacity: inviteLinkLoading ? 0.7 : 1,
+                    },
+                    pressed && { opacity: 0.8 },
+                  ]}
+                >
+                  {inviteLinkLoading ? (
+                    <ActivityIndicator color="#fff" size="small" />
+                  ) : (
+                    <>
+                      <MaterialCommunityIcons name="link-variant" size={17} color="#fff" />
+                      <Text style={styles.meetOwnerSecondaryButtonText}>Share invite link</Text>
+                    </>
+                  )}
+                </Pressable>
+              </>
+            ) : null}
           </View>
         ) : null}
 
@@ -2722,9 +2873,12 @@ export default function MapScreen() {
             </View>
 
             <View style={styles.meetAttendeesTabsRow}>
-              {(["going", "interested"] as const).map((tab) => {
+              {(["pending", "going", "interested"] as const).map((tab) => {
                 const selected = attendeeListTab === tab;
-                const count = selectedMeetAttendanceSummary[tab];
+                const count =
+                  tab === "pending"
+                    ? pendingMeetAttendeeCount
+                    : selectedMeetAttendanceSummary[tab];
                 return (
                   <Pressable
                     key={tab}
@@ -2740,7 +2894,11 @@ export default function MapScreen() {
                         selected && styles.meetAttendeesTabTextActive,
                       ]}
                     >
-                      {tab === "going" ? "Going" : "Interested"} ({count})
+                      {tab === "pending"
+                        ? "Pending"
+                        : tab === "going"
+                          ? "Going"
+                          : "Interested"} ({count})
                     </Text>
                   </Pressable>
                 );
@@ -2756,7 +2914,11 @@ export default function MapScreen() {
             ) : visibleMeetAttendees.length === 0 ? (
               <View style={styles.meetAttendeesStateBlock}>
                 <Text style={styles.meetAttendeesEmptyText}>
-                  No {attendeeListTab === "going" ? "going" : "interested"} attendees yet.
+                  No {attendeeListTab === "pending"
+                    ? "pending"
+                    : attendeeListTab === "going"
+                      ? "going"
+                      : "interested"} attendees yet.
                 </Text>
               </View>
             ) : (
@@ -2824,11 +2986,88 @@ export default function MapScreen() {
                           {subtitle}
                         </Text>
                       </View>
+                      {isSelectedMeetOwner && attendee.status === "pending" ? (
+                        <Pressable
+                          onPress={(event) => {
+                            event.stopPropagation();
+                            void approveAttendee(attendee.userId);
+                          }}
+                          style={styles.meetAttendeeApproveButton}
+                        >
+                          <Text style={styles.meetAttendeeApproveText}>Approve</Text>
+                        </Pressable>
+                      ) : isSelectedMeetOwner ? (
+                        <Pressable
+                          onPress={(event) => {
+                            event.stopPropagation();
+                            removeAttendee(attendee.userId);
+                          }}
+                          style={styles.meetAttendeeRemoveButton}
+                        >
+                          <Text style={styles.meetAttendeeRemoveText}>Remove</Text>
+                        </Pressable>
+                      ) : null}
                       <MaterialCommunityIcons
                         name="chevron-right"
                         size={21}
                         color="#777"
                       />
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+      <Modal
+        animationType="fade"
+        transparent
+        visible={inviteFriendsOpen}
+        onRequestClose={() => setInviteFriendsOpen(false)}
+      >
+        <View style={styles.meetAttendeesModalBackdrop}>
+          <View style={styles.meetAttendeesModalCard}>
+            <View style={styles.meetAttendeesModalHeader}>
+              <Text style={styles.meetAttendeesModalTitle}>Invite friends</Text>
+              <Pressable
+                onPress={() => setInviteFriendsOpen(false)}
+                style={styles.meetAttendeesModalCloseButton}
+              >
+                <MaterialCommunityIcons name="close" size={18} color="#fff" />
+              </Pressable>
+            </View>
+            {friendIds.length === 0 ? (
+              <Text style={styles.meetAttendeesEmptyText}>
+                Add friends first, or share an invite link.
+              </Text>
+            ) : (
+              <ScrollView>
+                {friendIds.map((friendId) => {
+                  const profile = profilesById[friendId];
+                  const name = getProfileMarkerName(profile, friendId);
+                  return (
+                    <Pressable
+                      key={friendId}
+                      onPress={() => void inviteFriendToMeet(friendId)}
+                      disabled={inviteFriendId === friendId}
+                      style={styles.meetAttendeeRow}
+                    >
+                      <View style={styles.meetAttendeeTextWrap}>
+                        <Text style={styles.meetAttendeeName}>{name}</Text>
+                        <Text style={styles.meetAttendeeSubtitle}>
+                          {profile?.username ? `@${profile.username}` : "Friend"}
+                        </Text>
+                      </View>
+                      {inviteFriendId === friendId ? (
+                        <ActivityIndicator color="#fff" size="small" />
+                      ) : (
+                        <MaterialCommunityIcons
+                          name="send-outline"
+                          size={19}
+                          color={colors.primary}
+                        />
+                      )}
                     </Pressable>
                   );
                 })}

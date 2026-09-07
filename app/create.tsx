@@ -338,11 +338,18 @@ export default function CreateScreen() {
   }`;
 
   async function createMeet() {
-    if (!effectiveUserId) return;
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    const ownerId = user?.id ?? null;
+    if (!ownerId) {
+      setError("You must be signed in to create a meet.");
+      return;
+    }
 
     const latestAccount = await refreshAccount(
-      effectiveUserId,
-      account?.email ?? null,
+      ownerId,
+      user?.email ?? account?.email ?? null,
     );
     if (!latestAccount?.isPremium) return;
 
@@ -412,25 +419,27 @@ export default function CreateScreen() {
       setCoordinates(resolvedCoordinates);
     }
 
-    const { data, error: insertErr } = await supabase
-      .from("meets")
-      .insert({
-        title: title.trim(),
-        description: description.trim() || null,
-        cover_image_url: coverImageUrl,
-        location_name: locationName.trim(),
-        address: address.trim() || null,
-        latitude: resolvedCoordinates.latitude,
-        longitude: resolvedCoordinates.longitude,
-        start_time: parsedStart,
-        end_time: parsedEnd,
-        created_by: effectiveUserId,
-        is_public: isPublic,
-        max_attendees: parsedMax,
-        status: "upcoming",
-      })
-      .select("id, latitude, longitude")
-      .single<{ id: string; latitude: number; longitude: number }>();
+    const { data: createdMeet, error: insertErr } = await supabase.rpc(
+      "create_meet",
+      {
+        p_title: title.trim(),
+        p_description: description.trim() || null,
+        p_cover_image_url: coverImageUrl,
+        p_location_name: locationName.trim(),
+        p_address: address.trim() || null,
+        p_latitude: resolvedCoordinates.latitude,
+        p_longitude: resolvedCoordinates.longitude,
+        p_start_time: parsedStart,
+        p_end_time: parsedEnd,
+        p_is_public: isPublic,
+        p_max_attendees: parsedMax,
+      },
+    );
+    const data = createdMeet as {
+      id: string;
+      latitude: number;
+      longitude: number;
+    } | null;
 
     if (insertErr || !data) {
       setError(insertErr?.message ?? "Could not create meet.");
