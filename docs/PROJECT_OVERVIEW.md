@@ -17,10 +17,11 @@ This is an Expo + React Native mobile app centered on location-based social disc
 - app/edit-profile.tsx: settings/profile editing, avatar/banner upload, visibility preferences, premium customization, and sign-out.
 - components/MapDataProvider.tsx: central data layer that fetches and merges friends, nearby users, profiles, live locations, meets, and attendance summaries.
 - components/UserAccountProvider.tsx: cached account and membership/premium state.
-- components/NotificationsOverlay.tsx: overlay UI for pending friend requests and accept/reject actions.
+- components/NotificationsOverlay.tsx: in-app notification UI for friend requests and private-meet invitations.
 - database/supabase.ts: Supabase client creation and persisted auth session setup.
 - supabase/migrations/: versioned SQL migrations for Supabase schema changes.
 - database/schema-contract.md: app-facing Supabase table/RPC/storage contract documentation.
+- docs/APP_GUIDE.md: consolidated frontend, backend, database, security, product-flow, and testing documentation.
 
 ## Data model assumptions visible in code
 
@@ -34,7 +35,11 @@ The app code indicates these key Supabase tables/RPCs are in use:
 - meet_attendees (Going/Interested state and counts)
 - user_memberships (free/premium gating)
 - profile_customizations (premium accent color)
-- RPCs: accept_friend_request, reject_friend_request
+- user_blocks, content_reports (safety and moderation)
+- moderation_admins, account_moderation, moderation_actions, moderation_appeals (moderation workflow)
+- meet_invitations, meet_invite_links (private meet access)
+- push_tokens, notification_events (push notification queue)
+- RPCs: friend lifecycle, meet creation/attendance/invitations, reporting, moderation, and appeals
 - Storage bucket: avatars
 
 ## Behavioral highlights
@@ -51,11 +56,8 @@ The app code indicates these key Supabase tables/RPCs are in use:
 - Baseline lint tooling and TypeScript are configured.
 - Database migration tracking is scaffolded under supabase/migrations/.
 - The initial database baseline has been generated from the current remote Supabase schema.
-- README is still Expo template content; project-specific setup is not yet documented.
+- README includes project-specific setup and validation commands.
 
-## Suggested next documentation additions
+## Documentation source of truth
 
-1. Replace README.md with project-specific setup (required env vars and local run steps).
-2. Keep database/schema-contract.md updated as table/RPC/storage contracts change.
-3. Add a short product flow doc (sign up -> map -> friend requests -> meets).
-4. Add troubleshooting notes for auth/session and location permission edge cases.
+Use docs/APP_GUIDE.md for cross-layer behavior and database/schema-contract.md for the app-facing database contract. Keep both updated when product or backend behavior changes.

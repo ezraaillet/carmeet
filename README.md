@@ -1,4 +1,8 @@
-# Welcome to your Expo app 👋
+# Cruizr
+
+Cruizr is a location-based social app for finding friends, sharing live locations, and creating public or private car meets.
+
+See [`docs/APP_GUIDE.md`](docs/APP_GUIDE.md) for frontend, backend, database, security, notification, and testing context.
 
 This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
 
@@ -15,6 +19,29 @@ This is an [Expo](https://expo.dev) project created with [`create-expo-app`](htt
    ```bash
    npx expo start
    ```
+
+Create a local `.env` with:
+
+```text
+EXPO_PUBLIC_SUPABASE_URL=your-supabase-url
+EXPO_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
+```
+
+Never put a Supabase service-role key in the app or client environment.
+
+## Validation
+
+```bash
+npx tsc --noEmit
+npm run lint
+git diff --check
+```
+
+Apply linked database migrations with:
+
+```bash
+npx supabase db push --linked
+```
 
 In the output, you'll find options to open the app in a
 

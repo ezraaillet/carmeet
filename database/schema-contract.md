@@ -135,6 +135,53 @@ Observed app-facing fields:
 - `blocked_id`
 - `created_at`
 
+### `content_reports`
+
+Stores user and meet reports for moderator review.
+
+- `id`
+- `reporter_id`
+- `reported_user_id` or `reported_meet_id`
+- `reason`
+- `details`
+- `status`
+- `created_at`
+
+### `meet_invitations`
+
+Stores direct private-meet invitations and response state.
+
+- `id`
+- `meet_id`
+- `invitee_id`
+- `invited_by`
+- `status`
+- `created_at`
+- `updated_at`
+
+Invitation statuses are `pending`, `accepted`, `declined`, and `revoked`.
+
+### `meet_invite_links`
+
+Stores hashed private-meet share tokens. Raw tokens are returned only when a host creates a link.
+
+- `id`
+- `meet_id`
+- `token_hash`
+- `created_by`
+- `expires_at`
+- `revoked_at`
+- `created_at`
+
+### Moderation tables
+
+- `moderation_admins`: explicit moderator allowlist.
+- `account_moderation`: current account status and expiration.
+- `moderation_actions`: moderator action audit records.
+- `moderation_appeals`: user appeals and moderator decisions.
+
+Account moderation statuses are `active`, `warned`, `suspended`, and `banned`.
+
 ## RPCs Used By App Code
 
 - `accept_friend_request(p_request_id)`
@@ -147,6 +194,19 @@ Observed app-facing fields:
 - `block_user(p_blocked_id)`
 - `unblock_user(p_blocked_id)`
 - `is_user_blocked(p_user_id)`
+- `create_meet(...)`
+- `create_meet_invitation(p_meet_id, p_invitee_id)`
+- `create_meet_invite_link(p_meet_id)`
+- `redeem_meet_invite_link(p_token)`
+- `respond_meet_invitation(p_meet_id, p_status)`
+- `approve_meet_attendee(p_meet_id, p_user_id, p_status)`
+- `remove_meet_attendee(p_meet_id, p_user_id)`
+- `is_moderator()`
+- `is_account_restricted(p_user_id)`
+- `submit_content_report(...)`
+- `moderate_report(p_report_id, p_action, p_notes)`
+- `submit_moderation_appeal(p_reason, p_details)`
+- `review_moderation_appeal(p_appeal_id, p_status, p_decision_notes)`
 
 ## Storage Buckets Used By App Code
 
@@ -172,9 +232,9 @@ Known upload paths include:
 - `meet_attendees`
 - `friend_requests`
 
-The app only receives nearby public locations through
+The app receives nearby public locations through
 `get_nearby_public_locations`; direct location reads are limited to the signed-in
-user and accepted friends with a fresh location.
+user and accepted friends. Friend locations may be stale and are rendered as offline.
 
 ## Baseline
 

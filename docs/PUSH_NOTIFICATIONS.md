@@ -1,10 +1,10 @@
 # Push Notifications
 
-Cruizr registers Expo push tokens in `push_tokens`. Database triggers enqueue friend-request and meet events in `notification_events`. The `send-push-notifications` Supabase Edge Function delivers pending events through Expo's push service.
+Cruizr registers Expo push tokens in `push_tokens`. Database triggers enqueue friend-request, meet, private-invitation, moderation, and appeal events in `notification_events`. The `send-push-notifications` Supabase Edge Function delivers pending events through Expo's push service.
 
 ## Required Supabase Setup
 
-The Edge Function is deployed to the linked CarMeet project. Configure a scheduled invocation in the Supabase Dashboard under **Edge Functions** or **Integrations > Cron**:
+The Edge Function is deployed to the linked Cruizr project. The linked database currently has a scheduled invocation running every minute:
 
 - Function: `send-push-notifications`
 - Method: `POST`
@@ -32,3 +32,7 @@ The app requests notification permission after sign-in and stores the device tok
 6. Run or wait for the scheduled function and confirm the recipient receives a push notification.
 7. Tap the notification and confirm it opens the relevant map/profile destination.
 8. RSVP to or edit a meet and verify the host/attendees receive the corresponding notification.
+9. Invite a friend to a private meet and confirm the notification includes the meet destination.
+10. Tap the private-meet notification and confirm the app opens that meet on the map.
+11. Apply a moderation action and confirm the user receives the reason, duration, and appeal guidance.
+12. Submit an appeal and verify the approval/denial notification.
