@@ -347,9 +347,12 @@ function RootLayoutInner() {
         const data = response.notification.request.content.data as {
           meet_id?: string;
           user_id?: string;
+          appeal?: boolean;
         };
 
-        if (data.meet_id) {
+        if (data.appeal) {
+          router.push("/appeal");
+        } else if (data.meet_id) {
           router.navigate({
             pathname: "/map",
             params: { focusMeetId: data.meet_id },
@@ -593,6 +596,7 @@ function RootLayoutInner() {
           <Tabs.Screen name="index" options={{ href: null }} />
           <Tabs.Screen name="auth" options={{ href: null, title: "Sign In" }} />
           <Tabs.Screen name="admin" options={{ href: null, title: "Moderation" }} />
+          <Tabs.Screen name="appeal" options={{ href: null, title: "Appeal" }} />
 
           <Tabs.Screen
             name="profile"

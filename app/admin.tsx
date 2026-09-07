@@ -22,6 +22,14 @@ type Report = {
   created_at: string;
 };
 
+type Appeal = {
+  id: string;
+  user_id: string;
+  reason: string;
+  details: string;
+  created_at: string;
+};
+
 const actions = [
   { value: "dismiss", label: "Dismiss" },
   { value: "warn", label: "Warn" },
@@ -35,6 +43,7 @@ export default function AdminScreen() {
   const router = useRouter();
   const [authorized, setAuthorized] = useState<boolean | null>(null);
   const [reports, setReports] = useState<Report[]>([]);
+  const [appeals, setAppeals] = useState<Appeal[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionId, setActionId] = useState<string | null>(null);
 
@@ -64,6 +73,12 @@ export default function AdminScreen() {
     } else {
       setReports((data ?? []) as Report[]);
     }
+    const { data: appealRows, error: appealError } = await supabase
+      .from("moderation_appeals")
+      .select("id, user_id, reason, details, created_at")
+      .eq("status", "pending")
+      .order("created_at", { ascending: true });
+    if (!appealError) setAppeals((appealRows ?? []) as Appeal[]);
     setLoading(false);
   }
 
@@ -86,6 +101,22 @@ export default function AdminScreen() {
     }
 
     setReports((current) => current.filter((item) => item.id !== report.id));
+  }
+
+  async function reviewAppeal(appeal: Appeal, status: "approved" | "denied") {
+    setActionId(appeal.id);
+    const { error } = await supabase.rpc("review_moderation_appeal", {
+      p_appeal_id: appeal.id,
+      p_status: status,
+      p_decision_notes:
+        status === "approved" ? "Appeal approved." : "Appeal denied after review.",
+    });
+    setActionId(null);
+    if (error) {
+      Alert.alert("Appeal review failed", error.message);
+      return;
+    }
+    setAppeals((current) => current.filter((item) => item.id !== appeal.id));
   }
 
   if (loading || authorized === null) {
@@ -121,6 +152,31 @@ export default function AdminScreen() {
         </Pressable>
       </View>
       <ScrollView contentContainerStyle={styles.content}>
+        <Text style={styles.sectionTitle}>Appeals ({appeals.length})</Text>
+        {appeals.map((appeal) => (
+          <View key={appeal.id} style={styles.card}>
+            <Text style={styles.cardTitle}>Account appeal</Text>
+            <Text style={styles.cardMeta}>User: {appeal.user_id}</Text>
+            <Text style={styles.cardMeta}>Subject: {appeal.reason}</Text>
+            <Text style={styles.details}>{appeal.details}</Text>
+            <View style={styles.actions}>
+              <Pressable
+                onPress={() => void reviewAppeal(appeal, "approved")}
+                disabled={actionId === appeal.id}
+                style={styles.actionButton}
+              >
+                <Text style={styles.actionText}>Approve</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => void reviewAppeal(appeal, "denied")}
+                disabled={actionId === appeal.id}
+                style={styles.dangerButton}
+              >
+                <Text style={styles.actionText}>Deny</Text>
+              </Pressable>
+            </View>
+          </View>
+        ))}
         {reports.length === 0 ? (
           <Text style={styles.empty}>No pending reports.</Text>
         ) : (
@@ -198,6 +254,7 @@ const styles = {
   },
   content: { padding: 16, gap: 12 },
   title: { color: "#fff", fontSize: 22, fontWeight: "800" as const },
+  sectionTitle: { color: "#fff", fontSize: 17, fontWeight: "800" as const, marginTop: 4 },
   muted: { color: "#999", marginTop: 5 },
   empty: { color: "#999", textAlign: "center" as const, marginTop: 40 },
   card: {
