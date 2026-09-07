@@ -2,7 +2,10 @@
 
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 
-import type { FriendRequest } from "../app/_layout";
+import type {
+  FriendRequest,
+  MeetInvitationNotification,
+} from "../app/_layout";
 import React from "react";
 import styles from "../styles/homestyles";
 
@@ -10,11 +13,13 @@ type Props = {
   open: boolean;
   onClose: () => void;
   pendingRequests: FriendRequest[];
+  meetInvitations: MeetInvitationNotification[];
   loading: boolean;
   error: string | null;
   actionLoadingId: string | null;
   onRespond: (requestId: string, status: "accepted" | "rejected") => void;
   onOpenProfile: (userId: string) => void;
+  onRespondToMeet: (meetId: string, status: "accepted" | "declined") => void;
 };
 
 function getRequesterName(req: FriendRequest) {
@@ -60,11 +65,13 @@ const NotificationsOverlay: React.FC<Props> = ({
   open,
   onClose,
   pendingRequests,
+  meetInvitations,
   loading,
   error,
   actionLoadingId,
   onRespond,
   onOpenProfile,
+  onRespondToMeet,
 }) => {
   if (!open) return null;
 
@@ -72,7 +79,7 @@ const NotificationsOverlay: React.FC<Props> = ({
     <View style={styles.notifOverlayBackdrop}>
       <View style={styles.notifOverlayCard}>
         <View style={styles.notifOverlayHeaderRow}>
-          <Text style={styles.notifOverlayTitle}>Friend Requests</Text>
+          <Text style={styles.notifOverlayTitle}>Notifications</Text>
           <Pressable onPress={onClose} hitSlop={8}>
             <Text style={styles.notifOverlayClose}>x</Text>
           </Pressable>
@@ -87,7 +94,7 @@ const NotificationsOverlay: React.FC<Props> = ({
           <View style={styles.notifOverlayBodyCenter}>
             <Text style={styles.notifErrorText}>{error}</Text>
           </View>
-        ) : pendingRequests.length === 0 ? (
+        ) : pendingRequests.length === 0 && meetInvitations.length === 0 ? (
           <View style={styles.notifOverlayBodyCenter}>
             <Text style={styles.notifOverlayBodyText}>
               No pending friend requests.
@@ -165,6 +172,46 @@ const NotificationsOverlay: React.FC<Props> = ({
                 </View>
               );
             })}
+            {meetInvitations.map((invitation) => (
+              <View key={invitation.id} style={styles.notifItemRow}>
+                <Pressable
+                  onPress={() => onRespondToMeet(invitation.meet_id, "accepted")}
+                  style={({ pressed }) => [
+                    styles.notifRequesterButton,
+                    pressed && { opacity: 0.82 },
+                  ]}
+                >
+                  <View style={styles.notifAvatarFallback}>
+                    <Text style={styles.notifAvatarInitials}>MEET</Text>
+                  </View>
+                  <View style={styles.notifItemContent}>
+                    <Text style={styles.notifItemText} numberOfLines={1}>
+                      {invitation.title}
+                    </Text>
+                    <Text style={styles.notifItemSub} numberOfLines={2}>
+                      {invitation.body}
+                    </Text>
+                    <Text style={styles.notifItemSub}>
+                      Sent {formatSentAgo(invitation.created_at)}
+                    </Text>
+                  </View>
+                </Pressable>
+                <View style={styles.notifButtonsRow}>
+                  <Pressable
+                    onPress={() => onRespondToMeet(invitation.meet_id, "accepted")}
+                    style={styles.notifAcceptBtn}
+                  >
+                    <Text style={styles.notifAcceptText}>Accept</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => onRespondToMeet(invitation.meet_id, "declined")}
+                    style={styles.notifDeclineBtn}
+                  >
+                    <Text style={styles.notifDeclineText}>Decline</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
           </View>
         )}
       </View>

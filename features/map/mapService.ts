@@ -131,3 +131,13 @@ export async function removeMeetAttendee(meetId: string, userId: string) {
 export async function redeemMeetInviteLink(token: string) {
   return supabase.rpc("redeem_meet_invite_link", { p_token: token });
 }
+
+export async function respondMeetInvitation(
+  meetId: string,
+  status: "accepted" | "declined",
+) {
+  return supabase.rpc("respond_meet_invitation", {
+    p_meet_id: meetId,
+    p_status: status,
+  });
+}

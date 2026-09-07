@@ -32,6 +32,14 @@ export type FriendRequest = {
   requester_profile?: FriendRequestProfile | null;
 };
 
+export type MeetInvitationNotification = {
+  id: string;
+  title: string;
+  body: string;
+  created_at: string;
+  meet_id: string;
+};
+
 function StartupSplash() {
   const { width } = useWindowDimensions();
   const carProgress = useRef(new Animated.Value(0)).current;
@@ -144,6 +152,7 @@ function RootLayoutInner() {
   const [isModerator, setIsModerator] = useState(false);
 
   const [pendingRequests, setPendingRequests] = useState<FriendRequest[]>([]);
+  const [meetInvitations, setMeetInvitations] = useState<MeetInvitationNotification[]>([]);
   const [pendingCount, setPendingCount] = useState<number>(0);
 
   const [notifOpen, setNotifOpen] = useState(false);
@@ -221,6 +230,7 @@ function RootLayoutInner() {
   const fetchPendingRequests = useCallback(async () => {
     if (!userId) {
       setPendingRequests([]);
+      setMeetInvitations([]);
       setPendingCount(0);
       return;
     }
@@ -228,17 +238,40 @@ function RootLayoutInner() {
     setNotifLoading(true);
     setNotifError(null);
 
-    const { data, error } = await supabase
-      .from("friend_requests")
-      .select("*")
-      .eq("to_user_id", userId)
-      .eq("status", "pending")
-      .order("created_at", { ascending: false });
+    const [{ data, error }, { data: invitationRows, error: invitationError }] =
+      await Promise.all([
+        supabase
+          .from("friend_requests")
+          .select("*")
+          .eq("to_user_id", userId)
+          .eq("status", "pending")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("notification_events")
+          .select("id, title, body, created_at, data")
+          .eq("recipient_user_id", userId)
+          .eq("notification_type", "meet_invitation")
+          .is("read_at", null)
+          .order("created_at", { ascending: false }),
+      ]);
+
+    const invitationNotifications = invitationError
+      ? []
+      : (invitationRows ?? [])
+          .map((row: any) => ({
+            id: row.id,
+            title: row.title,
+            body: row.body,
+            created_at: row.created_at,
+            meet_id: row.data?.meet_id,
+          }))
+          .filter((row) => Boolean(row.meet_id)) as MeetInvitationNotification[];
+    setMeetInvitations(invitationNotifications);
 
     if (error) {
       setNotifError(error.message);
       setPendingRequests([]);
-      setPendingCount(0);
+      setPendingCount(invitationNotifications.length);
     } else {
       const list = (data ?? []) as FriendRequest[];
       const requesterIds = Array.from(
@@ -270,11 +303,32 @@ function RootLayoutInner() {
       }));
 
       setPendingRequests(enrichedList);
-      setPendingCount(enrichedList.length);
+      setPendingCount(enrichedList.length + invitationNotifications.length);
     }
 
     setNotifLoading(false);
   }, [userId]);
+
+  async function respondToMeetInvitation(
+    meetId: string,
+    status: "accepted" | "declined",
+  ) {
+    if (!userId) return;
+    const { error } = await supabase.rpc("respond_meet_invitation", {
+      p_meet_id: meetId,
+      p_status: status,
+    });
+    if (error) {
+      setNotifError(error.message);
+      return;
+    }
+    setMeetInvitations((current) => current.filter((item) => item.meet_id !== meetId));
+    setPendingCount((count) => Math.max(0, count - 1));
+    if (status === "accepted") {
+      setNotifOpen(false);
+      router.navigate({ pathname: "/map", params: { focusMeetId: meetId } });
+    }
+  }
 
   useEffect(() => {
     if (!userId) return;
@@ -323,9 +377,10 @@ function RootLayoutInner() {
 
       setInitialAppReady(false);
 
-      if (!userId) {
-        setPendingRequests([]);
-        setPendingCount(0);
+    if (!userId) {
+      setPendingRequests([]);
+      setMeetInvitations([]);
+      setPendingCount(0);
         setNotifOpen(false);
         await refresh(null);
         if (!cancelled) setInitialAppReady(true);
@@ -357,6 +412,30 @@ function RootLayoutInner() {
           if (row.to_user_id !== userId) return;
           fetchPendingRequests();
         }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [userId, fetchPendingRequests]);
+
+  useEffect(() => {
+    if (!userId) return;
+
+    const channel = supabase
+      .channel("notification-events-inbox")
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "notification_events",
+          filter: `recipient_user_id=eq.${userId}`,
+        },
+        () => {
+          void fetchPendingRequests();
+        },
       )
       .subscribe();
 
@@ -540,15 +619,17 @@ function RootLayoutInner() {
           />
         </Tabs>
 
-        <NotificationsOverlay
+      <NotificationsOverlay
           open={notifOpen}
           onClose={closeNotifications}
-          pendingRequests={pendingRequests}
+        pendingRequests={pendingRequests}
+        meetInvitations={meetInvitations}
           loading={notifLoading}
           error={notifError}
           actionLoadingId={actionLoadingId}
           onRespond={handleRespond}
-          onOpenProfile={openRequesterProfile}
+        onOpenProfile={openRequesterProfile}
+        onRespondToMeet={respondToMeetInvitation}
         />
       </View>
 
