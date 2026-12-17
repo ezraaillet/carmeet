@@ -38,6 +38,18 @@ Observed app-facing fields:
 - `speed`
 - `updated_at`
 
+### `user_home_privacy`
+
+Owner-only home privacy configuration. These fields are intentionally kept out of
+`profiles` so public profile reads cannot expose the home pin.
+
+Observed app-facing fields:
+
+- `user_id`
+- `lat`
+- `lng`
+- `radius_m`
+
 ### `friend_requests`
 
 Used for pending friend request notifications and request lifecycle.

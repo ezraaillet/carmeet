@@ -1083,6 +1083,100 @@ const profileStyles = StyleSheet.create({
     color: "white",
   },
 
+  homePrivacyToggle: {
+    marginTop: 10,
+    alignSelf: "flex-start",
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: "#ccc",
+    backgroundColor: "#f7f7f7",
+  },
+
+  homePrivacyToggleSelected: {
+    borderColor: colors.primary,
+    backgroundColor: colors.primary,
+  },
+
+  homePrivacyToggleText: {
+    color: "#333",
+    fontWeight: "700",
+  },
+
+  homePrivacyToggleTextSelected: {
+    color: "#fff",
+  },
+
+  homePrivacyPinButton: {
+    marginTop: 10,
+    minHeight: 44,
+    paddingHorizontal: 14,
+    borderRadius: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    backgroundColor: colors.gunmetal,
+  },
+
+  homePrivacyPinButtonText: {
+    color: "#fff",
+    fontWeight: "700",
+  },
+
+  homePrivacyStatus: {
+    marginTop: 8,
+    color: colors.steel,
+    fontSize: 12,
+  },
+
+  homePrivacyRadiusLabel: {
+    marginTop: 16,
+  },
+
+  homePrivacySlider: {
+    height: 36,
+    justifyContent: "center",
+  },
+
+  homePrivacySliderTrack: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: "#d0d0d0",
+    justifyContent: "center",
+  },
+
+  homePrivacySliderFill: {
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: colors.primary,
+  },
+
+  homePrivacySliderThumb: {
+    position: "absolute",
+    marginLeft: -10,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: colors.primary,
+    borderWidth: 2,
+    borderColor: "#fff",
+  },
+
+  homePrivacyRadiusValue: {
+    color: colors.gunmetal,
+    fontSize: 14,
+    fontWeight: "800",
+    textAlign: "center",
+  },
+
+  homePrivacyError: {
+    marginTop: 8,
+    color: colors.primary,
+    fontSize: 13,
+  },
+
   // Your original style
   text: {
     fontSize: 18,

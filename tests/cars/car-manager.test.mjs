@@ -139,6 +139,11 @@ function fixture(options = {}) {
       requestMediaLibraryPermissionsAsync: async () => ({ status: 'granted' }),
       launchImageLibraryAsync: () => options.picker ? options.picker() : Promise.resolve({ canceled: false, assets: [{ uri: 'file:///photo.jpg', mimeType: 'image/jpeg' }] }),
     },
+    'expo-location': {
+      Accuracy: { High: 'high' },
+      requestForegroundPermissionsAsync: async () => ({ status: 'granted' }),
+      getCurrentPositionAsync: async () => ({ coords: { latitude: 30, longitude: -92 } }),
+    },
     fetch: async () => ({ arrayBuffer: async () => new ArrayBuffer(4) }),
     '@expo/vector-icons': { MaterialCommunityIcons: 'Icon' },
     '@/components/CarManager': { default: Manager, __esModule: true },

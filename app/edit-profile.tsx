@@ -1,4 +1,5 @@
 import * as ImagePicker from "expo-image-picker";
+import * as Location from "expo-location";
 
 import {
   ActivityIndicator,
@@ -6,6 +7,7 @@ import {
   Image,
   KeyboardAvoidingView,
   Linking,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -50,6 +52,9 @@ type ProfileRow = {
   display_name: string | null;
   photo_url: string | null;
   location_visibility: string | null;
+  home_privacy_lat?: number | null;
+  home_privacy_lng?: number | null;
+  home_privacy_radius_m?: number | null;
   bio?: string | null;
   city?: string | null;
   state?: string | null;
@@ -75,6 +80,9 @@ type SettingsSection =
   | "account";
 
 const DEFAULT_ACCENT_COLOR = "#ef4444";
+const HOME_PRIVACY_MIN_MILES = 0.05;
+const HOME_PRIVACY_MAX_MILES = 2;
+const HOME_PRIVACY_STEP_MILES = 0.05;
 const ACCENT_COLOR_PRESETS = [
   "#ef4444",
   "#dc2626",
@@ -91,6 +99,47 @@ const PREMIUM_FEATURE_ICONS: ComponentProps<typeof MaterialCommunityIcons>["name
   "link-variant",
   "palette-outline",
 ];
+
+function HomePrivacyRadiusSlider({
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (value: number) => void;
+}) {
+  const [width, setWidth] = useState(0);
+  const fraction = (value - min) / (max - min);
+  const updateFromX = useCallback((x: number) => {
+    if (!width) return;
+    const raw = min + Math.max(0, Math.min(1, x / width)) * (max - min);
+    onChange(Math.round(raw / step) * step);
+  }, [max, min, onChange, step, width]);
+  const responder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: (event) => updateFromX(event.nativeEvent.locationX),
+    onPanResponderMove: (event) => updateFromX(event.nativeEvent.locationX),
+  }), [updateFromX]);
+
+  return (
+    <View
+      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+      {...responder.panHandlers}
+      style={s.homePrivacySlider}
+    >
+      <View style={s.homePrivacySliderTrack}>
+        <View style={[s.homePrivacySliderFill, { width: `${fraction * 100}%` }]} />
+        <View style={[s.homePrivacySliderThumb, { left: `${fraction * 100}%` }]} />
+      </View>
+    </View>
+  );
+}
 
 export default function EditProfileScreen() {
   const params = useLocalSearchParams<{ section?: string }>();
@@ -112,6 +161,12 @@ export default function EditProfileScreen() {
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [bannerUrl, setBannerUrl] = useState<string | null>(null);
   const [locationVis, setLocationVis] = useState("everyone");
+  const [homePrivacyEnabled, setHomePrivacyEnabled] = useState(false);
+  const [homePrivacyLat, setHomePrivacyLat] = useState<number | null>(null);
+  const [homePrivacyLng, setHomePrivacyLng] = useState<number | null>(null);
+  const [homePrivacyRadiusMiles, setHomePrivacyRadiusMiles] = useState(HOME_PRIVACY_MIN_MILES);
+  const [homePrivacyLoading, setHomePrivacyLoading] = useState(false);
+  const [homePrivacyError, setHomePrivacyError] = useState<string | null>(null);
   const [locationTrackingMode, setLocationTrackingModeState] =
     useState<LocationTrackingMode>("while_using");
   const [locationTrackingError, setLocationTrackingError] = useState<string | null>(null);
@@ -202,6 +257,14 @@ export default function EditProfileScreen() {
     setPhotoUrl(row?.photo_url ?? null);
     setBannerUrl(row?.banner_url ?? null);
     setLocationVis(row?.location_visibility ?? "everyone");
+    const hasHomePrivacy = Number.isFinite(row?.home_privacy_lat) && Number.isFinite(row?.home_privacy_lng) &&
+      Number.isFinite(row?.home_privacy_radius_m);
+    setHomePrivacyEnabled(hasHomePrivacy);
+    setHomePrivacyLat(hasHomePrivacy ? row?.home_privacy_lat ?? null : null);
+    setHomePrivacyLng(hasHomePrivacy ? row?.home_privacy_lng ?? null : null);
+    setHomePrivacyRadiusMiles(hasHomePrivacy
+      ? Math.min(HOME_PRIVACY_MAX_MILES, Math.max(HOME_PRIVACY_MIN_MILES, (row?.home_privacy_radius_m ?? 0) / 1609.344))
+      : HOME_PRIVACY_MIN_MILES);
     setBio(row?.bio ?? "");
     setInstagramHandle(row?.instagram_handle ?? "");
     setTiktokHandle(row?.tiktok_handle ?? "");
@@ -429,6 +492,28 @@ export default function EditProfileScreen() {
     });
   }
 
+  async function setHomePrivacyPin() {
+    setHomePrivacyLoading(true);
+    setHomePrivacyError(null);
+    try {
+      const permission = await Location.requestForegroundPermissionsAsync();
+      if (permission.status !== "granted") {
+        setHomePrivacyError("Location permission is needed to set your home pin.");
+        return;
+      }
+      const position = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
+      setHomePrivacyLat(position.coords.latitude);
+      setHomePrivacyLng(position.coords.longitude);
+      setHomePrivacyEnabled(true);
+    } catch {
+      setHomePrivacyError("Could not get your current location. Please try again.");
+    } finally {
+      setHomePrivacyLoading(false);
+    }
+  }
+
   async function saveProfile(returnToMain = false) {
     if (!myUserId) return;
 
@@ -448,6 +533,11 @@ export default function EditProfileScreen() {
         return;
       }
       setLocationTrackingError(null);
+      if (homePrivacyEnabled && (homePrivacyLat === null || homePrivacyLng === null)) {
+        setError("Set a home pin before saving the home privacy zone.");
+        setSaving(false);
+        return;
+      }
     }
 
     const payload = {
@@ -473,6 +563,20 @@ export default function EditProfileScreen() {
 
     if (upErr) {
       setError(upErr.message);
+      setSaving(false);
+      return;
+    }
+
+    const privacyResult = homePrivacyEnabled
+      ? await supabase.from("user_home_privacy").upsert({
+          user_id: myUserId,
+          lat: homePrivacyLat,
+          lng: homePrivacyLng,
+          radius_m: homePrivacyRadiusMiles * 1609.344,
+        }, { onConflict: "user_id" })
+      : await supabase.from("user_home_privacy").delete().eq("user_id", myUserId);
+    if (privacyResult.error) {
+      setError(privacyResult.error.message);
       setSaving(false);
       return;
     }
@@ -990,6 +1094,55 @@ export default function EditProfileScreen() {
                 );
               })}
             </View>
+          </View>
+          <View style={s.field}>
+            <Text style={s.label}>Home privacy zone</Text>
+            <Text style={[s.placeholderText, s.settingsHelperText]}>
+              Hide your live location from non-friends around home. Friends can still see you normally.
+            </Text>
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityState={{ checked: homePrivacyEnabled }}
+              onPress={() => {
+                setHomePrivacyEnabled((enabled) => !enabled);
+                setHomePrivacyError(null);
+              }}
+              style={[s.homePrivacyToggle, homePrivacyEnabled && s.homePrivacyToggleSelected]}
+            >
+              <Text style={[s.homePrivacyToggleText, homePrivacyEnabled && s.homePrivacyToggleTextSelected]}>
+                {homePrivacyEnabled ? "Enabled" : "Disabled"}
+              </Text>
+            </Pressable>
+            {homePrivacyEnabled ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void setHomePrivacyPin()}
+                  disabled={homePrivacyLoading}
+                  style={s.homePrivacyPinButton}
+                >
+                  {homePrivacyLoading ? <ActivityIndicator color="#fff" /> : <MaterialCommunityIcons name="crosshairs-gps" size={18} color="#fff" />}
+                  <Text style={s.homePrivacyPinButtonText}>
+                    {homePrivacyLat === null ? "Set pin at my current location" : "Update home pin"}
+                  </Text>
+                </Pressable>
+                {homePrivacyLat !== null && homePrivacyLng !== null ? (
+                  <Text style={s.homePrivacyStatus}>Home pin saved. Your exact pin is never shared.</Text>
+                ) : null}
+                <Text style={[s.label, s.homePrivacyRadiusLabel]}>Privacy radius</Text>
+                <HomePrivacyRadiusSlider
+                  value={homePrivacyRadiusMiles}
+                  min={HOME_PRIVACY_MIN_MILES}
+                  max={HOME_PRIVACY_MAX_MILES}
+                  step={HOME_PRIVACY_STEP_MILES}
+                  onChange={setHomePrivacyRadiusMiles}
+                />
+                <Text style={s.homePrivacyRadiusValue}>
+                  {homePrivacyRadiusMiles.toFixed(2)} mi ({(homePrivacyRadiusMiles * 1.60934).toFixed(2)} km)
+                </Text>
+                {homePrivacyError ? <Text style={s.homePrivacyError}>{homePrivacyError}</Text> : null}
+              </>
+            ) : null}
           </View>
           <View style={s.field}>
             <Text style={s.label}>Location tracking</Text>

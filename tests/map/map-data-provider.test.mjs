@@ -31,7 +31,10 @@ async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' 
   let accountValue = { account, accessScope: scope };
   const api = {
     reply(query) {
-      if (query.table === 'profiles') return ok((query.filters.find(f => f[0] === 'in')?.[2] ?? []).map(profile));
+      if (query.table === 'profiles') {
+        return ok((query.filters.find(f => f[0] === 'in')?.[2] ?? []).map(profile));
+      }
+      if (query.table === 'user_home_privacy') return ok([{ user_id: authId, lat: 30, lng: -90, radius_m: 250 }]);
       if (query.table === 'locations') return ok([loc(authId)]);
       return ok();
     },
@@ -149,6 +152,9 @@ test('actual provider coalesces only pending full refreshes; profiles publish in
   assert.equal(first, f.value.refresh('A'));
   await f.drain();
   assert.equal(f.value.profilesById.A.id, 'A');
+  assert.equal(f.value.profilesById.A.home_privacy_radius_m, 250);
+  assert.equal(f.value.profilesById.A.profile_visibility, 'public');
+  assert.ok(f.requests.some(q => q.table === 'user_home_privacy' && q.columns.includes('radius_m')));
   assert.equal(f.value.loading, true);
   assert.equal(f.requests.filter(q => q.table === 'friendships').length, 1);
   const profileMap = f.value.profilesById;

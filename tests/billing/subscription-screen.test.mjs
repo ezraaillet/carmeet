@@ -120,6 +120,11 @@ function fixture(options = {}) {
   const dependencies = {
     react, 'react/jsx-runtime': runtime, 'react-native': native,
     'expo-image-picker': {}, '@expo/vector-icons': { MaterialCommunityIcons: 'Icon' },
+    'expo-location': {
+      Accuracy: { High: 'high' },
+      requestForegroundPermissionsAsync: async () => ({ status: 'granted' }),
+      getCurrentPositionAsync: async () => ({ coords: { latitude: 30, longitude: -92 } }),
+    },
     '@/styles/themes': { colors }, '@/styles/profilestyles': styles,
     '@/utils/profileReadiness': {},
     '@/components/CarManager': { default: () => null, __esModule: true },

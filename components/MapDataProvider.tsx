@@ -20,6 +20,9 @@ type Profile = {
   photo_url: string | null;
   profile_visibility?: string | null;
   location_visibility?: string | null;
+  home_privacy_lat?: number | null;
+  home_privacy_lng?: number | null;
+  home_privacy_radius_m?: number | null;
   bio?: string | null;
   city?: string | null;
   state?: string | null;
@@ -107,6 +110,7 @@ function newOwner(uid: string | null, epoch: number, sessionId: string | null = 
 
 const MapDataContext = createContext<MapDataState | null>(null);
 const profileColumns = "id, username, display_name, photo_url, profile_visibility, location_visibility, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, onboarded";
+const ownPrivacyColumns = "user_id, lat, lng, radius_m";
 const meetColumns = "id, title, description, cover_image_url, location_name, address, latitude, longitude, start_time, end_time, created_by, is_public, is_sandbox, max_attendees, status, created_at, updated_at";
 
 function authSessionId(token?: string) {
@@ -172,16 +176,26 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
     const uniq = [...new Set(requested)].filter((id) => !owner.blocks.includes(id));
     if (!uniq.length || !isCurrent(owner)) return;
     const tickets = Object.fromEntries(uniq.map((id) => [id, owner.profileSeq[id] = (owner.profileSeq[id] ?? 0) + 1]));
-    const [profiles, memberships, customizations] = await Promise.all([
+    const [profiles, memberships, customizations, ownPrivacy] = await Promise.all([
       supabase.from("profiles").select(profileColumns).in("id", uniq),
       supabase.from("user_memberships")
         .select("user_id, plan, status, provider, billing_provider, billing_environment, billing_entitlement_id, provider_product_id, current_period_end").in("user_id", uniq),
       supabase.from("profile_customizations").select("user_id, accent_color").in("user_id", uniq),
+      owner.uid && uniq.includes(owner.uid)
+        ? supabase.from("user_home_privacy").select(ownPrivacyColumns).eq("user_id", owner.uid)
+        : Promise.resolve({ data: [], error: null }),
     ]);
     if (!isCurrent(owner)) return;
     if (profiles.error) throw profiles.error;
     const membershipById = new Map<string, PremiumMembership>((memberships.error ? [] : memberships.data ?? []).map((row) => [row.user_id, row]));
     const colorById = new Map<string, string | null>((customizations.error ? [] : customizations.data ?? []).map((row) => [row.user_id, row.accent_color]));
+    const ownPrivacyRow = (ownPrivacy.error ? [] : ownPrivacy.data ?? [])[0] as
+      { lat?: number; lng?: number; radius_m?: number } | undefined;
+    const ownHomePrivacy = ownPrivacyRow ? {
+      home_privacy_lat: ownPrivacyRow.lat ?? null,
+      home_privacy_lng: ownPrivacyRow.lng ?? null,
+      home_privacy_radius_m: ownPrivacyRow.radius_m ?? null,
+    } : {};
     const rows: Record<string, Profile> = {};
     const missing: string[] = [];
     uniq.forEach((id) => {
@@ -194,7 +208,7 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
       const premium = ownAccount
         ? hasPremiumMembership(ownAccount.membership) || hasSandboxAccess(ownAccount.sandboxAccess)
         : !!membership && "provider" in membership && hasPremiumMembership(membership);
-      rows[id] = { ...profile, membership_plan: membership?.plan ?? null,
+      rows[id] = { ...profile, ...(id === owner.uid ? ownHomePrivacy : {}), membership_plan: membership?.plan ?? null,
         membership_status: membership?.status ?? null, accent_color: colorById.get(id) ?? null,
         is_active_premium: premium };
       if (profile.photo_url) void Image.prefetch(profile.photo_url).catch(() => {});

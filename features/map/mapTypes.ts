@@ -21,6 +21,9 @@ export type Profile = {
   snapchat_handle?: string | null;
   profile_visibility?: string | null;
   location_visibility?: string | null;
+  home_privacy_lat?: number | null;
+  home_privacy_lng?: number | null;
+  home_privacy_radius_m?: number | null;
   membership_plan?: string | null;
   membership_status?: string | null;
   accent_color?: string | null;
