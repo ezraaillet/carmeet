@@ -17,7 +17,6 @@ import {
   Text,
   TextInput,
   View,
-  type LayoutChangeEvent,
   useWindowDimensions,
 } from "react-native";
 import {
@@ -55,6 +54,7 @@ import {
 } from "@/utils/profileReadiness";
 import {
   fetchUserMarkerCardData,
+  fetchUserCars,
   getCurrentAuthUser,
   insertFriendRequest,
   blockUser,
@@ -65,7 +65,6 @@ import {
   approveMeetAttendee,
   removeMeetAttendee,
   redeemMeetInviteLink,
-  upsertLocation,
 } from "@/features/map/mapService";
 import {
   getLocationTrackingMode,
@@ -78,6 +77,13 @@ import { colors } from "@/styles/themes";
 import styles from "@/styles/mapstyles";
 import { supabase } from "../database/supabase";
 import { useIsFocused } from "@react-navigation/native";
+import { useUserAccount } from "@/components/UserAccountProvider";
+import {
+  ClusterMapMarker,
+  UserMapMarker,
+  getMarkerInitials,
+  type MarkerAvatarData,
+} from "@/components/map/UserMapMarker";
 
 const OVERLAP_THRESHOLD_METERS = 1.5;
 const OVERLAP_SPREAD_RADIUS_METERS = 7;
@@ -91,6 +97,28 @@ const MEET_MARKER_Z_INDEX = 1000;
 const CLUSTER_MARKER_Z_INDEX = 1200;
 const INITIAL_LOCATION_LATITUDE_DELTA = 0.0725;
 const FOLLOW_LOCATION_LATITUDE_DELTA = 0.0145;
+const MARKER_PREFETCH_CONCURRENCY = 3;
+const MARKER_CARD_CACHE_TTL_MS = 2 * 60 * 1000;
+const INITIAL_MAP_REGION: Region = {
+  latitude: 37.78825,
+  longitude: -122.4324,
+  latitudeDelta: 0.05,
+  longitudeDelta: 0.05,
+};
+
+async function withLocationTimeout<T>(work: PromiseLike<T>, timeoutMs = 10000): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve(work),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Location request timed out.")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 type UserMarkerItem = {
   type: "user";
@@ -124,6 +152,13 @@ type MeetAttendeeListItem = {
   profile: Profile | null;
 };
 
+type MarkerCardData = Awaited<ReturnType<typeof fetchUserMarkerCardData>>;
+type MarkerCardCacheEntry = {
+  signature: string;
+  request: Promise<MarkerCardData>;
+  expiresAt: number;
+};
+
 type ReportTarget =
   | { type: "user"; id: string; name: string }
   | { type: "meet"; id: string; name: string };
@@ -137,24 +172,8 @@ const REPORT_REASONS = [
 ] as const;
 type ReportReason = (typeof REPORT_REASONS)[number]["value"];
 
-type MarkerAvatarData = {
-  userId: string;
-  uri: string | null;
-  initials: string;
-  borderColor?: string;
-};
-
-function getMarkerInitials(name: string) {
-  return name
-    .split(" ")
-    .map((x) => x[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
-}
-
-function getProfileMarkerName(profile: Profile | undefined, userId: string) {
-  return profile?.display_name || profile?.username || userId.slice(0, 8);
+function getProfileMarkerName(profile: Profile | undefined) {
+  return profile?.display_name?.trim() || profile?.username?.trim() || "?";
 }
 
 function getProfileMarkerBorderColor(profile: Profile | undefined) {
@@ -167,13 +186,14 @@ function getProfileMarkerAvatar(
   profile: Profile | undefined,
   userId: string,
 ): MarkerAvatarData {
-  const markerName = getProfileMarkerName(profile, userId);
+  const markerName = getProfileMarkerName(profile);
 
   return {
     userId,
     uri: profile?.photo_url ?? null,
     initials: getMarkerInitials(markerName),
     borderColor: getProfileMarkerBorderColor(profile),
+    isPremium: Boolean(profile?.is_active_premium),
   };
 }
 
@@ -226,102 +246,6 @@ function formatMeetRowTime(startTime?: string | null) {
   });
 }
 
-const UserPinAvatar = React.memo(function UserPinAvatar({
-  uri,
-  initials,
-  borderColor,
-  fresh = true,
-  onLayout,
-}: {
-  uri: string | null;
-  initials: string;
-  borderColor: string;
-  fresh?: boolean;
-  onLayout?: (event: LayoutChangeEvent) => void;
-}) {
-  return (
-    <View
-      collapsable={false}
-      onLayout={onLayout}
-      style={[styles.userPinMarker, { opacity: fresh ? 1 : 0.45 }]}
-    >
-      <View style={[styles.userPinAvatarRing, { borderColor }]}>
-        {uri ? (
-          <Image source={{ uri }} style={styles.userPinAvatarImage} />
-        ) : (
-          <View style={styles.userPinAvatarFallback}>
-            <Text style={styles.userPinAvatarInitials}>{initials}</Text>
-          </View>
-        )}
-      </View>
-      <View style={[styles.userPinTail, { borderTopColor: borderColor }]} />
-    </View>
-  );
-});
-
-const ClusterMarker = React.memo(function ClusterMarker({
-  avatars,
-  count,
-  offsetAboveCurrentUser = false,
-}: {
-  avatars: MarkerAvatarData[];
-  count: number;
-  offsetAboveCurrentUser?: boolean;
-}) {
-  return (
-    <View
-      style={[
-        styles.clusterPinMarker,
-        offsetAboveCurrentUser ? styles.clusterPinMarkerOffsetAboveUser : null,
-      ]}
-    >
-      <View
-        style={[
-          styles.clusterAvatarFan,
-          offsetAboveCurrentUser
-            ? styles.clusterAvatarFanOffsetAboveUser
-            : null,
-        ]}
-      >
-        {avatars.slice(0, 3).map((avatar, index) => (
-          <View
-            key={`${avatar.userId}-${index}`}
-            style={[
-              styles.clusterAvatarRing,
-              index === 0
-                ? styles.clusterAvatarLeft
-                : index === 1
-                  ? styles.clusterAvatarCenter
-                  : styles.clusterAvatarRight,
-              {
-                borderColor: avatar.borderColor ?? DEFAULT_MARKER_BORDER_COLOR,
-              },
-            ]}
-          >
-            {avatar.uri ? (
-              <Image
-                source={{ uri: avatar.uri }}
-                style={styles.clusterAvatarImage}
-              />
-            ) : (
-              <View style={styles.clusterAvatarFallback}>
-                <Text style={styles.clusterAvatarInitials}>
-                  {avatar.initials}
-                </Text>
-              </View>
-            )}
-          </View>
-        ))}
-        {count > 3 ? (
-          <View style={styles.clusterAvatarCountBadge}>
-            <Text style={styles.clusterAvatarCountText}>{count}</Text>
-          </View>
-        ) : null}
-      </View>
-    </View>
-  );
-});
-
 const UserMarkerLayer = React.memo(function UserMarkerLayer({
   userMarkerItems,
   profilesById,
@@ -344,13 +268,8 @@ const UserMarkerLayer = React.memo(function UserMarkerLayer({
         const markerAvatar = getProfileMarkerAvatar(p, loc.user_id);
 
         const fresh = isFresh(loc.updated_at, 2 * 60 * 1000);
-        const markerUri = markerAvatar.uri;
-        const markerInitials = markerAvatar.initials;
-        const markerBorderColor =
-          markerAvatar.borderColor ?? DEFAULT_MARKER_BORDER_COLOR;
-
         return (
-          <Marker
+          <UserMapMarker
             key={`user-mode-${clusterModeVersion}-${loc.user_id}`}
             identifier={`user-${loc.user_id}`}
             coordinate={{ latitude: adjLat, longitude: adjLng }}
@@ -361,16 +280,10 @@ const UserMarkerLayer = React.memo(function UserMarkerLayer({
                 : OTHER_USER_MARKER_Z_INDEX
             }
             onPress={() => onUserMarkerPress(loc.user_id)}
-            tracksViewChanges={loc.user_id === effectiveMyUserId}
+            avatar={markerAvatar}
+            fresh={fresh}
             stopPropagation
-          >
-            <UserPinAvatar
-              uri={markerUri}
-              initials={markerInitials}
-              borderColor={markerBorderColor}
-              fresh={fresh}
-            />
-          </Marker>
+          />
         );
       })}
     </>
@@ -392,8 +305,6 @@ const MeetMarkerLayer = React.memo(function MeetMarkerLayer({
   meetMarkersTrackViewChanges: boolean;
   onMeetMarkerPress: (meetId: string) => void;
 }) {
-  if (!showMeetPins) return null;
-
   return (
     <>
       {meetMarkers.map((meet) => {
@@ -406,7 +317,9 @@ const MeetMarkerLayer = React.memo(function MeetMarkerLayer({
             coordinate={{ latitude: meet.latitude, longitude: meet.longitude }}
             zIndex={MEET_MARKER_Z_INDEX}
             tracksViewChanges={meetMarkersTrackViewChanges}
+            opacity={showMeetPins ? 1 : 0}
             onPress={(event) => {
+              if (!showMeetPins) return;
               event.stopPropagation?.();
               onMeetMarkerPress(meet.id);
             }}
@@ -432,16 +345,12 @@ const ClusterMarkerLayer = React.memo(function ClusterMarkerLayer({
   profilesById,
   currentUserLocation,
   clusterModeVersion,
-  clusterMarkerRedrawVersion,
-  clusterMarkersTrackViewChanges,
   onClusterMarkerPress,
 }: {
   clusterMarkerItems: ClusterMarkerItem[];
   profilesById: Record<string, Profile>;
   currentUserLocation: LiveLoc | null;
   clusterModeVersion: number;
-  clusterMarkerRedrawVersion: number;
-  clusterMarkersTrackViewChanges: boolean;
   onClusterMarkerPress: (item: ClusterMarkerItem) => void;
 }) {
   return (
@@ -462,10 +371,10 @@ const ClusterMarkerLayer = React.memo(function ClusterMarkerLayer({
             getProfileMarkerAvatar(profilesById[member.userId], member.userId),
           );
 
-        const clusterMarkerKey = `cluster-mode-${clusterModeVersion}-${clusterMarkerRedrawVersion}-${item.key}`;
+        const clusterMarkerKey = `cluster-mode-${clusterModeVersion}-${item.key}`;
 
         return (
-          <Marker
+          <ClusterMapMarker
             key={clusterMarkerKey}
             identifier={clusterMarkerKey}
             coordinate={{ latitude: item.lat, longitude: item.lng }}
@@ -473,19 +382,15 @@ const ClusterMarkerLayer = React.memo(function ClusterMarkerLayer({
             title="Nearby group"
             description={`${item.count} people nearby`}
             zIndex={CLUSTER_MARKER_Z_INDEX}
-            tracksViewChanges={clusterMarkersTrackViewChanges}
+            avatars={clusterAvatars}
+            count={item.count}
+            offsetAboveCurrentUser={offsetAboveCurrentUser}
             onPress={(event) => {
               event.stopPropagation?.();
               onClusterMarkerPress(item);
             }}
             stopPropagation
-          >
-            <ClusterMarker
-              avatars={clusterAvatars}
-              count={item.count}
-              offsetAboveCurrentUser={offsetAboveCurrentUser}
-            />
-          </Marker>
+          />
         );
       })}
     </>
@@ -516,6 +421,7 @@ export default function MapScreen() {
   const isProgrammaticCameraMoveRef = useRef(false);
   const selectedMeetIdRef = useRef<string | null>(null);
   const selectedUserIdRef = useRef<string | null>(null);
+  const markerCardCacheRef = useRef(new Map<string, MarkerCardCacheEntry>());
   const { height: screenHeight, width: screenWidth } = useWindowDimensions();
   const collapsedSheetHeight = Math.round(screenHeight * 0.33);
   const expandedSheetHeight = Math.round(screenHeight * 0.76);
@@ -524,6 +430,19 @@ export default function MapScreen() {
   ).current;
   const sheetDragStartHeightRef = useRef(collapsedSheetHeight);
   const sheetVisibleHeightRef = useRef(collapsedSheetHeight);
+
+  const [myUserId, setMyUserId] = useState<string | null>(null);
+  const authed = myUserId !== null;
+  const { account, accessScope } = useUserAccount();
+  const mapData = useMapData();
+  const { authHydrated, sessionEpoch } = mapData;
+  const renderIdentity = useMemo(() => ({ userId: myUserId, sessionEpoch }), [myUserId, sessionEpoch]);
+  const identityRef = useRef(renderIdentity);
+  // Invalidate old callbacks as soon as the provider publishes a new session.
+  identityRef.current = renderIdentity;
+  const [localIdentity, setLocalIdentity] = useState(renderIdentity);
+  const identityReady = authHydrated && mapData.myUserId === myUserId && localIdentity === renderIdentity;
+  const mapDataMatchesUser = authHydrated && !!myUserId && mapData.myUserId === myUserId;
 
   const {
     profilesById,
@@ -536,15 +455,25 @@ export default function MapScreen() {
     refresh,
     refreshMeets,
     loading: mapDataLoading,
-    myUserId: mapDataUserId,
+    error: mapDataError,
     setMyLiveLocation,
     setMyMarkerReady,
-  } = useMapData();
+  } = useMemo(() => mapDataMatchesUser ? mapData : {
+    ...mapData,
+    profilesById: {}, locationsById: {}, friendIds: [], blockedUserIds: [], meets: [],
+    myMeetAttendanceByMeetId: {}, meetAttendeeSummaryByMeetId: {}, error: null,
+  }, [mapData, mapDataMatchesUser]);
+  const refreshMeetsRef = useRef(refreshMeets);
+  refreshMeetsRef.current = refreshMeets;
+  const setMyMarkerReadyRef = useRef(setMyMarkerReady);
+  setMyMarkerReadyRef.current = setMyMarkerReady;
 
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
-  const [authed, setAuthed] = useState(false);
-  const [myUserId, setMyUserId] = useState<string | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [locationPending, setLocationPending] = useState(false);
+  const [locationRetry, setLocationRetry] = useState(0);
+  const [meetRefreshError, setMeetRefreshError] = useState<string | null>(null);
 
   const [, setCheckingProfileReady] = useState(true);
   const [, setIsProfileReady] = useState<boolean>(true);
@@ -553,19 +482,16 @@ export default function MapScreen() {
   const [myMarkerRendered, setMyMarkerRendered] = useState(false);
   const [mapReady, setMapReady] = useState(false);
 
-  const [region, setRegion] = useState<Region>({
-    latitude: 37.78825,
-    longitude: -122.4324,
-    latitudeDelta: 0.05,
-    longitudeDelta: 0.05,
-  });
+  const [region, setRegion] = useState<Region>(INITIAL_MAP_REGION);
   const [myLocationForMarker, setMyLocationForMarker] =
     useState<LiveLoc | null>(null);
+  const latestFixTimestampRef = useRef(0);
 
   const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
   const [profileActionsOpen, setProfileActionsOpen] = useState(false);
   const [selectedProfile, setSelectedProfile] = useState<Profile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [carsLoading, setCarsLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [sendingRequest, setSendingRequest] = useState(false);
   const [blockActionLoading, setBlockActionLoading] = useState(false);
@@ -595,9 +521,9 @@ export default function MapScreen() {
   const [inviteFriendsOpen, setInviteFriendsOpen] = useState(false);
   const [inviteFriendId, setInviteFriendId] = useState<string | null>(null);
   const [showMeetPins, setShowMeetPins] = useState(true);
-  const [clusterMarkerRedrawVersion, setClusterMarkerRedrawVersion] =
+  const [meetMarkerRedrawVersion, setMeetMarkerRedrawVersion] =
     useState(0);
-  const [clusterMarkersTrackViewChanges, setClusterMarkersTrackViewChanges] =
+  const [meetMarkersTrackViewChanges, setMeetMarkersTrackViewChanges] =
     useState(false);
   const previousMeetMarkerRedrawStateRef = useRef({
     selectedMeetId,
@@ -629,11 +555,11 @@ export default function MapScreen() {
       showMeetPins,
       meetIdsKey,
     };
-    setClusterMarkerRedrawVersion((version) => version + 1);
-    setClusterMarkersTrackViewChanges(true);
+    setMeetMarkerRedrawVersion((version) => version + 1);
+    setMeetMarkersTrackViewChanges(true);
 
     const timeout = setTimeout(() => {
-      setClusterMarkersTrackViewChanges(false);
+      setMeetMarkersTrackViewChanges(false);
     }, 350);
 
     return () => clearTimeout(timeout);
@@ -643,33 +569,98 @@ export default function MapScreen() {
   );
   useEffect(() => {
     let mounted = true;
-
-    (async () => {
-      const user = await getCurrentAuthUser();
-      if (mounted) {
-        setAuthed(!!user);
-        setMyUserId(user?.id ?? null);
-        setCheckingAuth(false);
+    let authEventReceived = false;
+    const applyIdentity = (userId: string | null) => {
+      if (!mounted) return;
+      if (identityRef.current.userId !== userId) {
+        identityRef.current = { userId, sessionEpoch: identityRef.current.sessionEpoch };
       }
-    })();
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
-      setAuthed(!!session?.user);
-      setMyUserId(session?.user?.id ?? null);
+      setMyUserId(userId);
       setCheckingAuth(false);
+    };
+    const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
+      authEventReceived = true;
+      applyIdentity(session?.user?.id ?? null);
+    });
+    void withLocationTimeout(getCurrentAuthUser()).then((user) => {
+      if (!authEventReceived) applyIdentity(user?.id ?? null);
+    }).catch(() => {
+      if (!authEventReceived) applyIdentity(null);
     });
 
     return () => {
       mounted = false;
+      identityRef.current = { userId: null, sessionEpoch: identityRef.current.sessionEpoch };
       sub.subscription.unsubscribe();
     };
   }, []);
 
   useEffect(() => {
+    if (localIdentity === renderIdentity) return;
+    setMyLocationForMarker(null);
+    latestFixTimestampRef.current = 0;
+    setGotFix(false);
+    setMyMarkerRendered(false);
+    setMyMarkerReadyRef.current(false);
+    setMapReady(false);
+    setRegion(INITIAL_MAP_REGION);
+    setHasPermission(null);
+    setLocationError(null);
+    setLocationPending(false);
+    setMeetRefreshError(null);
+    setSelectedUserId(null);
+    setSelectedMeetId(null);
+    setSelectedProfile(null);
+    setSelectedUserCars([]);
+    setCarsLoading(false);
+    setProfileLoading(false);
+    setProfileError(null);
+    setFriendRelationshipState("none");
+    setProfileActionsOpen(false);
+    setAttendeeListOpen(false);
+    setAttendeeListLoading(false);
+    setAttendeeListError(null);
+    setMeetAttendees([]);
+    setReportTarget(null);
+    setReportSubmitting(false);
+    setMeetAttendanceSavingStatus(null);
+    setMeetOwnerActionLoading(null);
+    setInviteFriendsOpen(false);
+    setInviteLinkLoading(false);
+    setFocusedClusterKey(null);
+    selectedUserIdRef.current = null;
+    selectedMeetIdRef.current = null;
+    hasUserMovedMapRef.current = false;
+    isProgrammaticCameraMoveRef.current = false;
+    setLocalIdentity(renderIdentity);
+  }, [localIdentity, renderIdentity]);
+
+  useEffect(() => {
+    markerCardCacheRef.current.clear();
+  }, [renderIdentity]);
+
+  useEffect(() => {
+    if (identityReady && mapDataMatchesUser) setMyMarkerReady(myMarkerRendered);
+  }, [identityReady, mapDataMatchesUser, myMarkerRendered, setMyMarkerReady]);
+
+  useEffect(() => {
+    if (!identityReady || !isMapFocused || !myUserId) return;
+    const identity = renderIdentity;
+    let cancelled = false;
+    setMeetRefreshError(null);
+    void refreshMeetsRef.current(myUserId).catch(() => {
+      if (!cancelled && identityRef.current === identity) {
+        setMeetRefreshError("Could not update meets. Previously loaded meets are still shown.");
+      }
+    });
+    return () => { cancelled = true; };
+  }, [identityReady, isMapFocused, myUserId, renderIdentity]);
+
+  useEffect(() => {
     let cancelled = false;
 
     (async () => {
-      if (!authed || !myUserId) {
+      if (!identityReady || !authed || !myUserId) {
         setCheckingProfileReady(false);
         setIsProfileReady(false);
         return;
@@ -679,10 +670,10 @@ export default function MapScreen() {
 
       try {
         const profile = await ensureMinimalProfileExists(myUserId);
-        if (cancelled) return;
+        if (cancelled || identityRef.current !== renderIdentity) return;
         setIsProfileReady(hasMapProfileData(profile));
       } catch {
-        if (cancelled) return;
+        if (cancelled || identityRef.current !== renderIdentity) return;
         setIsProfileReady(false);
       }
 
@@ -692,40 +683,47 @@ export default function MapScreen() {
     return () => {
       cancelled = true;
     };
-  }, [authed, myUserId]);
+  }, [authed, identityReady, myUserId, renderIdentity]);
 
   useEffect(() => {
-    (async () => {
-      if (!authed) return;
-
-      const fg = await Location.requestForegroundPermissionsAsync();
-      if (fg.status !== "granted") {
+    if (!identityReady || !myUserId) return;
+    const identity = renderIdentity;
+    let cancelled = false;
+    const current = () => !cancelled && identityRef.current === identity;
+    setHasPermission(null);
+    void (async () => {
+      try {
+        const fg = await withLocationTimeout(Location.requestForegroundPermissionsAsync(), 15000);
+        if (!current()) return;
+        setHasPermission(fg.status === "granted");
+        if (fg.status !== "granted") {
+          setLocationError("Location permission is denied. Enable it in Settings to show your map pin.");
+          return;
+        }
+        // Background setup must not delay the foreground watch or first pin.
+        void getLocationTrackingMode().then((mode) => {
+          if (current() && mode === "always") return setLocationTrackingMode("always");
+        }).catch(() => {});
+      } catch {
+        if (!current()) return;
         setHasPermission(false);
-        return;
+        setLocationError("Could not check location permission. Please try again.");
       }
-
-      if ((await getLocationTrackingMode()) === "always") {
-        await setLocationTrackingMode("always");
-      }
-
-      setHasPermission(true);
     })();
-  }, [authed]);
+    return () => { cancelled = true; };
+  }, [identityReady, myUserId, locationRetry, renderIdentity]);
 
   const upsertMyLocation = useCallback(
-    async (lat: number, lng: number, heading?: number, speed?: number) => {
-      const user = await getCurrentAuthUser();
-      if (!user) return;
+    async (identity: { userId: string | null; sessionEpoch: number }, location: LiveLoc, signal: AbortSignal) => {
+      const { data, error: sessionError } = await withLocationTimeout(supabase.auth.getSession(), 8000);
+      const session = data.session;
+      if (sessionError || !session?.access_token || session.user.id !== identity.userId ||
+          identityRef.current !== identity || signal.aborted) return;
 
-      const { error } = await upsertLocation({
-        userId: user.id,
-        lat,
-        lng,
-        heading,
-        speed,
-      });
-
-      if (error) console.warn("Supabase upsert error:", error.message);
+      // Pin dispatch to the checked owner even if the SDK resolves a new account token later.
+      const { error } = await supabase.from("locations").upsert(location)
+        .setHeader("Authorization", `Bearer ${session.access_token}`).abortSignal(signal);
+      if (error && !signal.aborted) console.warn("Location upload failed:", error.message);
     },
     [],
   );
@@ -769,155 +767,106 @@ export default function MapScreen() {
   );
 
   useEffect(() => {
-    if (!isMapFocused || !hasPermission || !authed || !myUserId) return;
+    if (!identityReady || !isMapFocused || !hasPermission || !myUserId) return;
+    const identity = renderIdentity;
+    let sub: Location.LocationSubscription | null = null;
+    let cancelled = false;
+    let hasAppliedFix = false;
+    let upload: AbortController | null = null;
+    const current = () => !cancelled && identityRef.current === identity;
+    setLocationPending(true);
+    setLocationError(null);
 
-      let sub: Location.LocationSubscription | null = null;
-      let cancelled = false;
+    const watchdog = setTimeout(() => {
+      if (!current()) return;
+      setLocationPending(false);
+      if (!hasAppliedFix) setLocationError("No GPS fix yet. Check Location Services or try again. The map is still available.");
+    }, 12000);
 
-      const applyLocationToMap = async (
-        position: Location.LocationObject,
-        options: { animateIfAllowed: boolean },
-      ) => {
-        if (cancelled) return;
-
-        const uid = myUserId;
-        if (cancelled) return;
-
-        const nextLocation = {
-          user_id: uid,
-          lat: position.coords.latitude,
-          lng: position.coords.longitude,
-          heading: position.coords.heading ?? undefined,
-          speed: position.coords.speed ?? undefined,
-          updated_at: new Date().toISOString(),
-        };
-        setMyLiveLocation(nextLocation);
-        setMyLocationForMarker(nextLocation);
-
-        setRegion((r) => ({
-          ...r,
-          latitude: position.coords.latitude,
-          longitude: position.coords.longitude,
-        }));
-
-        const canAnimateToMe =
-          options.animateIfAllowed &&
-          !hasRequestedMeetTarget &&
-          !hasUserMovedMapRef.current &&
-          !selectedMeetIdRef.current;
-
-        if (canAnimateToMe) {
-          followMyLocationOnMap(
-            {
-              latitude: position.coords.latitude,
-              longitude: position.coords.longitude,
-            },
-            {
-              duration: 700,
-              latitudeDelta: INITIAL_LOCATION_LATITUDE_DELTA,
-              respectSheetOffset: false,
-            },
-          );
-        }
-
-        setGotFix(true);
+    const applyLocation = (position: Location.LocationObject, publish: boolean) => {
+      if (!current() || !Number.isFinite(position.coords.latitude) ||
+          !Number.isFinite(position.coords.longitude)) return;
+      const timestamp = Number.isFinite(position.timestamp) ? position.timestamp : Date.now();
+      if (timestamp < latestFixTimestampRef.current) return;
+      latestFixTimestampRef.current = timestamp;
+      const firstFix = !hasAppliedFix;
+      hasAppliedFix = true;
+      const nextLocation: LiveLoc = {
+        user_id: myUserId,
+        lat: position.coords.latitude,
+        lng: position.coords.longitude,
+        heading: position.coords.heading ?? undefined,
+        speed: position.coords.speed ?? undefined,
+        updated_at: new Date(timestamp).toISOString(),
       };
+      setMyLocationForMarker(nextLocation);
+      setMyLiveLocation(nextLocation);
+      setGotFix(true);
+      setLocationPending(false);
+      setLocationError(null);
 
-      (async () => {
-        try {
-          const lastKnown = await Location.getLastKnownPositionAsync();
-          if (lastKnown) {
-            await applyLocationToMap(lastKnown, { animateIfAllowed: true });
-          }
-        } catch (e: any) {
-          console.warn("Last-known location error:", e?.message ?? e);
-        }
+      if (!hasRequestedMeetTarget && !hasUserMovedMapRef.current &&
+          !selectedMeetIdRef.current && !selectedUserIdRef.current) {
+        followMyLocationOnMap({ latitude: nextLocation.lat, longitude: nextLocation.lng }, {
+          duration: 650,
+          latitudeDelta: firstFix ? INITIAL_LOCATION_LATITUDE_DELTA : FOLLOW_LOCATION_LATITUDE_DELTA,
+          respectSheetOffset: !firstFix,
+        });
+      }
+      if (publish && !upload) {
+        const controller = new AbortController();
+        upload = controller;
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        void withLocationTimeout(upsertMyLocation(identity, nextLocation, controller.signal), 8000).catch(() => {
+          // Local GPS remains usable while uploads are offline.
+        }).finally(() => {
+          controller.abort();
+          clearTimeout(timeout);
+          if (upload === controller) upload = null;
+        });
+      }
+    };
 
-        try {
-          const current = await Location.getCurrentPositionAsync({
-            accuracy: Location.Accuracy.High,
-          });
+    // Start watching before (and independently of) one-shot GPS and network work.
+    void Location.watchPositionAsync({
+      accuracy: Location.Accuracy.BestForNavigation,
+      distanceInterval: 5,
+      timeInterval: 3000,
+    }, (position) => applyLocation(position, true), () => {
+      if (current() && !hasAppliedFix) {
+        setLocationPending(false);
+        setLocationError("Location updates are unavailable. Check Location Services or try again.");
+      }
+    }).then((subscription) => {
+      if (!current()) subscription.remove();
+      else sub = subscription;
+    }).catch(() => {
+      if (current() && !hasAppliedFix) {
+        setLocationPending(false);
+        setLocationError("Location updates could not start. Check Location Services or try again.");
+      }
+    });
 
-          if (cancelled) return;
+    void withLocationTimeout(Location.getLastKnownPositionAsync({ maxAge: 120000 }), 1500)
+      .then((position) => { if (position) applyLocation(position, false); }).catch(() => {});
+    void withLocationTimeout(Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }))
+      .then((position) => applyLocation(position, true)).catch(() => {});
 
-          await applyLocationToMap(current, { animateIfAllowed: true });
-
-          await upsertMyLocation(
-            current.coords.latitude,
-            current.coords.longitude,
-            current.coords.heading ?? undefined,
-            current.coords.speed ?? undefined,
-          );
-        } catch (e: any) {
-          console.warn("Current location error:", e?.message ?? e);
-        }
-
-        if (cancelled) return;
-
-        try {
-          sub = await Location.watchPositionAsync(
-            {
-              accuracy: Location.Accuracy.BestForNavigation,
-              distanceInterval: 5,
-              timeInterval: 3000,
-            },
-            async ({ coords }) => {
-              if (cancelled) return;
-
-              if (myUserId) {
-                const nextLocation = {
-                  user_id: myUserId,
-                  lat: coords.latitude,
-                  lng: coords.longitude,
-                  heading: coords.heading ?? undefined,
-                  speed: coords.speed ?? undefined,
-                  updated_at: new Date().toISOString(),
-                };
-                setMyLiveLocation(nextLocation);
-                setMyLocationForMarker(nextLocation);
-              }
-
-              const shouldFollowMyLocation =
-                !hasRequestedMeetTarget &&
-                !hasUserMovedMapRef.current &&
-                !selectedMeetIdRef.current &&
-                !selectedUserIdRef.current;
-
-              if (shouldFollowMyLocation) {
-                followMyLocationOnMap(
-                  { latitude: coords.latitude, longitude: coords.longitude },
-                  {
-                    duration: 650,
-                    latitudeDelta: FOLLOW_LOCATION_LATITUDE_DELTA,
-                    respectSheetOffset: true,
-                  },
-                );
-              }
-
-              await upsertMyLocation(
-                coords.latitude,
-                coords.longitude,
-                coords.heading ?? undefined,
-                coords.speed ?? undefined,
-              );
-            },
-          );
-        } catch (e: any) {
-          console.warn("Location watch error:", e?.message ?? e);
-        }
-      })();
-
-      return () => {
-        cancelled = true;
-        sub?.remove();
-      };
+    return () => {
+      cancelled = true;
+      clearTimeout(watchdog);
+      upload?.abort();
+      sub?.remove();
+    };
   }, [
+    identityReady,
+    renderIdentity,
     isMapFocused,
     hasPermission,
-    authed,
     upsertMyLocation,
     setMyLiveLocation,
     myUserId,
+    locationRetry,
     hasRequestedMeetTarget,
     followMyLocationOnMap,
   ]);
@@ -930,10 +879,7 @@ export default function MapScreen() {
     () => Object.keys(profilesById),
     [profilesById],
   );
-  // The first GPS fix can arrive before auth/bootstrap state has propagated.
-  // Use its resolved user ID so the current marker can render immediately.
-  const effectiveMyUserId =
-    myUserId ?? mapDataUserId ?? myLocationForMarker?.user_id ?? null;
+  const effectiveMyUserId = myUserId;
 
   const sourceLocations = useMemo(
     () =>
@@ -962,30 +908,7 @@ export default function MapScreen() {
       .map((item) => item.userId);
   }, [region.latitude, region.longitude, sourceLocations]);
 
-  const markerDataSignature = useMemo(() => {
-    const locationSignature = Object.values(locationsById)
-      .map(
-        (loc) => `${loc.user_id}:${loc.lat}:${loc.lng}:${loc.updated_at ?? ""}`,
-      )
-      .sort()
-      .join("|");
-    const profileSignature = Object.values(profilesById)
-      .map(
-        (profile) =>
-          `${profile.id}:${profile.photo_url ?? ""}:${profile.display_name ?? ""}:${profile.username ?? ""}:${profile.is_active_premium ? "1" : "0"}:${profile.accent_color ?? ""}`,
-      )
-      .sort()
-      .join("|");
-    const friendSignature = [...friendIds].sort().join("|");
-
-    return `${effectiveMyUserId ?? ""}::${friendSignature}::${locationSignature}::${profileSignature}`;
-  }, [effectiveMyUserId, friendIds, locationsById, profilesById]);
-
   const mapMarkers = useMemo(() => {
-    // Include the map-data signature so marker generation reruns when refreshes
-    // update friends/profiles/location rows even if the region has not changed.
-    void markerDataSignature;
-
     const nearbyThresholdMeters = Math.max(
       20,
       Math.min(120, 40 * (region.latitudeDelta / 0.05)),
@@ -1073,7 +996,11 @@ export default function MapScreen() {
     const individualLocations: LiveLoc[] = [...alwaysRenderedLocations];
 
     groups.forEach((group, groupIdx) => {
-      if (shouldShowClusters && group.length >= CLUSTER_MIN_SIZE) {
+      const groupKey = `cluster-${group
+        .map((loc) => loc.user_id)
+        .sort()
+        .join("-")}-${groupIdx}`;
+      if (shouldShowClusters && group.length >= CLUSTER_MIN_SIZE && focusedClusterKey !== groupKey) {
         const centerLat =
           group.reduce((sum, loc) => sum + loc.lat, 0) / group.length;
         const centerLng =
@@ -1081,10 +1008,7 @@ export default function MapScreen() {
 
         renderedMarkers.push({
           type: "cluster",
-          key: `cluster-${group
-            .map((loc) => loc.user_id)
-            .sort()
-            .join("-")}-${groupIdx}`,
+          key: groupKey,
           lat: centerLat,
           lng: centerLng,
           count: group.length,
@@ -1152,9 +1076,9 @@ export default function MapScreen() {
     effectiveMyUserId,
     friendIds,
     locationsById,
-    markerDataSignature,
     profilesById,
     region.latitudeDelta,
+    focusedClusterKey,
     shouldShowClusters,
     sourceLocations,
   ]);
@@ -1236,29 +1160,31 @@ export default function MapScreen() {
 
   const handleRegionChange = useCallback(
     (_nextRegion: Region, details?: { isGesture?: boolean }) => {
+      if (identityRef.current !== renderIdentity) return;
       if (details?.isGesture) {
         hasUserMovedMapRef.current = true;
         isProgrammaticCameraMoveRef.current = false;
       }
     },
-    [],
+    [renderIdentity],
   );
 
   const handleRegionChangeComplete = useCallback(
     (nextRegion: Region, details?: { isGesture?: boolean }) => {
+      if (identityRef.current !== renderIdentity) return;
       setRegion(nextRegion);
 
       if (isProgrammaticCameraMoveRef.current) {
         isProgrammaticCameraMoveRef.current = false;
-      } else if (details?.isGesture !== false) {
+      } else if (details?.isGesture === true) {
         hasUserMovedMapRef.current = true;
       }
 
-      if (focusedClusterKey !== null) {
+      if (focusedClusterKey !== null && details?.isGesture === true) {
         setFocusedClusterKey(null);
       }
     },
-    [focusedClusterKey],
+    [focusedClusterKey, renderIdentity],
   );
 
   const meetMarkers = useMemo(() => {
@@ -1323,6 +1249,80 @@ export default function MapScreen() {
     [effectiveMyUserId, mapMarkers],
   );
 
+  const nearbyMarkerUserIds = useMemo(() => {
+    const ids = new Set<string>();
+    mapMarkers.forEach((item) => {
+      if (item.type === "user") ids.add(item.loc.user_id);
+      else item.members.forEach((member) => ids.add(member.userId));
+    });
+    ids.delete(effectiveMyUserId ?? "");
+    return [...ids];
+  }, [effectiveMyUserId, mapMarkers]);
+
+  const getMarkerCardData = useCallback((userId: string) => {
+    const profile = profilesById[userId];
+    const signature = [
+      profile?.id ?? userId,
+      profile?.photo_url ?? "",
+      profile?.display_name ?? "",
+      profile?.username ?? "",
+      profile?.is_active_premium ? "1" : "0",
+      profile?.accent_color ?? "",
+    ].join(":");
+    const cached = markerCardCacheRef.current.get(userId);
+    if (cached?.signature === signature && cached.expiresAt > Date.now()) {
+      return cached.request;
+    }
+
+    const request = fetchUserMarkerCardData(userId, myUserId, { includeCars: false }).catch((error) => {
+      if (markerCardCacheRef.current.get(userId)?.request === request) {
+        markerCardCacheRef.current.delete(userId);
+      }
+      throw error;
+    });
+    markerCardCacheRef.current.set(userId, {
+      signature,
+      request,
+      expiresAt: Date.now() + MARKER_CARD_CACHE_TTL_MS,
+    });
+    return request;
+  }, [myUserId, profilesById]);
+
+  useEffect(() => {
+    if (!identityReady || !myUserId) return;
+    let cancelled = false;
+    const timeout = setTimeout(() => {
+      let nextIndex = 0;
+      const worker = async () => {
+        while (!cancelled) {
+          const userId = nearbyMarkerUserIds[nextIndex++];
+          if (!userId) return;
+          await getMarkerCardData(userId).catch(() => {
+            // A failed prefetch remains invisible; tapping the marker retries it.
+          });
+        }
+      };
+      void Promise.all(
+        Array.from(
+          { length: Math.min(MARKER_PREFETCH_CONCURRENCY, nearbyMarkerUserIds.length) },
+          () => worker(),
+        ),
+      );
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+    };
+  }, [getMarkerCardData, identityReady, myUserId, nearbyMarkerUserIds]);
+
+  useEffect(() => {
+    if (typeof Image.prefetch !== "function") return;
+    nearbyMarkerUserIds.forEach((userId) => {
+      const uri = profilesById[userId]?.photo_url;
+      if (uri) void Image.prefetch(uri).catch(() => {});
+    });
+  }, [nearbyMarkerUserIds, profilesById]);
+
   const clusterMarkerItems = useMemo(
     () =>
       mapMarkers.filter(
@@ -1332,14 +1332,15 @@ export default function MapScreen() {
   );
 
   const currentUserLocation = useMemo(() => {
-    if (!effectiveMyUserId) return null;
+    if (!identityReady || !effectiveMyUserId) return null;
 
-    const loc = locationsById[effectiveMyUserId];
+    const loc = myLocationForMarker?.user_id === effectiveMyUserId
+      ? myLocationForMarker : locationsById[effectiveMyUserId];
     if (!loc || !Number.isFinite(loc.lat) || !Number.isFinite(loc.lng))
       return null;
 
     return loc;
-  }, [effectiveMyUserId, locationsById]);
+  }, [identityReady, effectiveMyUserId, locationsById, myLocationForMarker]);
 
   const selectedMeet = useMemo(() => {
     if (!selectedMeetId) return null;
@@ -1474,47 +1475,21 @@ export default function MapScreen() {
     ],
   );
 
-  const focusMyLocation = useCallback(async () => {
-    let target = currentUserLocation
+  const focusMyLocation = useCallback(() => {
+    if (identityRef.current !== renderIdentity || !myUserId) return;
+    const target = currentUserLocation
       ? {
           latitude: currentUserLocation.lat,
           longitude: currentUserLocation.lng,
         }
       : null;
 
-    if (!target) {
-      try {
-        const current = await Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.High,
-        });
-
-        target = {
-          latitude: current.coords.latitude,
-          longitude: current.coords.longitude,
-        };
-
-        if (effectiveMyUserId) {
-          setMyLiveLocation({
-            user_id: effectiveMyUserId,
-            lat: current.coords.latitude,
-            lng: current.coords.longitude,
-            heading: current.coords.heading ?? undefined,
-            speed: current.coords.speed ?? undefined,
-            updated_at: new Date().toISOString(),
-          });
-        }
-
-        setGotFix(true);
-      } catch (e: any) {
-        console.warn("Focus location error:", e?.message ?? e);
-        return;
-      }
-    }
-
-    if (!target) return;
-
     closeProfileCard();
     hasUserMovedMapRef.current = false;
+    if (!target) {
+      setLocationRetry((value) => value + 1);
+      return;
+    }
     followMyLocationOnMap(target, {
       duration: 700,
       latitudeDelta: FOLLOW_LOCATION_LATITUDE_DELTA,
@@ -1522,18 +1497,20 @@ export default function MapScreen() {
     });
   }, [
     currentUserLocation,
-    effectiveMyUserId,
+    myUserId,
+    renderIdentity,
     followMyLocationOnMap,
-    setMyLiveLocation,
   ]);
 
   const toggleMeetMarkers = useCallback(() => {
-    setMyMarkerRendered(false);
     setShowMeetPins((visible) => !visible);
   }, []);
 
   const loadMeetAttendees = useCallback(
     async (meetId: string) => {
+      const identity = renderIdentity;
+      if (identityRef.current !== identity) return;
+      const current = () => identityRef.current === identity && selectedMeetIdRef.current === meetId;
       setAttendeeListLoading(true);
       setAttendeeListError(null);
 
@@ -1543,6 +1520,7 @@ export default function MapScreen() {
             .select("user_id, status, updated_at")
             .eq("meet_id", meetId)
             .order("updated_at", { ascending: false });
+        if (!current()) return;
 
         if (attendanceError) throw attendanceError;
 
@@ -1584,6 +1562,7 @@ export default function MapScreen() {
               .in("user_id", attendeeUserIds),
           ]);
 
+        if (!current()) return;
         if (profileResult.error) throw profileResult.error;
 
         if (membershipResult.error) {
@@ -1664,13 +1643,14 @@ export default function MapScreen() {
 
         setMeetAttendees(visibleAttendees);
       } catch (e: any) {
+        if (!current()) return;
         setMeetAttendees([]);
         setAttendeeListError(e?.message ?? "Could not load attendees.");
       } finally {
-        setAttendeeListLoading(false);
+        if (current()) setAttendeeListLoading(false);
       }
     },
-    [effectiveMyUserId, friendIds],
+    [effectiveMyUserId, friendIds, renderIdentity],
   );
 
   const openMeetAttendeeList = useCallback(
@@ -2206,24 +2186,35 @@ export default function MapScreen() {
 
   const handleMarkerPress = useCallback(
     async (userId: string) => {
-      if (!userId || userId === myUserId) return;
+      if (!userId || userId === myUserId || identityRef.current !== renderIdentity) return;
 
       setSelectedMeetId(null);
       setSelectedUserId(userId);
+      selectedUserIdRef.current = userId;
       setProfileError(null);
 
       setProfileLoading(true);
+      setCarsLoading(true);
       setSelectedUserCars([]);
       setFriendRelationshipState("none");
       setSelectedProfile(profilesById[userId] ?? null);
 
+      const results = await getMarkerCardData(userId).catch(() => {
+        if (identityRef.current === renderIdentity && selectedUserIdRef.current === userId) {
+          setProfileError("Could not load this profile. Please try again.");
+          setProfileLoading(false);
+          setCarsLoading(false);
+        }
+        return null;
+      });
+      if (!results || identityRef.current !== renderIdentity || selectedUserIdRef.current !== userId) return;
       const [
         { data: profileData, error: profileErrorRaw },
-        { data: carsData, error: carsError },
+        ,
         { data: friendshipData, error: friendshipError },
         { data: outgoingRequestData, error: outgoingRequestError },
         { data: incomingRequestData, error: incomingRequestError },
-      ] = await fetchUserMarkerCardData(userId, myUserId);
+      ] = results;
 
       if (profileErrorRaw) {
         setProfileError(profileErrorRaw.message);
@@ -2246,9 +2237,6 @@ export default function MapScreen() {
         setProfileError(null);
       }
 
-      if (carsError) setProfileError((prev) => prev ?? carsError.message);
-      else setSelectedUserCars(carsData ?? []);
-
       const relationshipQueryError =
         friendshipError || outgoingRequestError || incomingRequestError;
       if (relationshipQueryError) {
@@ -2266,8 +2254,17 @@ export default function MapScreen() {
       }
 
       setProfileLoading(false);
+
+      const { data: carsData, error: carsError } = await fetchUserCars(userId).catch((error) => ({
+        data: null,
+        error,
+      }));
+      if (identityRef.current !== renderIdentity || selectedUserIdRef.current !== userId) return;
+      setCarsLoading(false);
+      if (carsError) setProfileError((prev) => prev ?? carsError.message);
+      else setSelectedUserCars(carsData ?? []);
     },
-    [myUserId, profilesById],
+    [getMarkerCardData, myUserId, profilesById, renderIdentity],
   );
 
   useEffect(() => {
@@ -2279,10 +2276,12 @@ export default function MapScreen() {
   }, [handleMarkerPress, params.focusUserId]);
 
   const closeProfileCard = () => {
+    selectedUserIdRef.current = null;
     setSelectedUserId(null);
     setSelectedProfile(null);
     setProfileError(null);
     setProfileLoading(false);
+    setCarsLoading(false);
     setSelectedUserCars([]);
     setFriendRelationshipState("none");
   };
@@ -2422,6 +2421,7 @@ export default function MapScreen() {
   }, [reportDetails, reportReason, reportSubmitting, reportTarget]);
 
   const handleMeetMarkerPress = useCallback((meetId: string) => {
+    if (identityRef.current !== renderIdentity) return;
     setSelectedUserId(null);
     setSelectedProfile(null);
     setProfileError(null);
@@ -2429,9 +2429,10 @@ export default function MapScreen() {
     setSelectedUserCars([]);
     setFriendRelationshipState("none");
     setSelectedMeetId(meetId);
-  }, []);
+  }, [renderIdentity]);
 
   const handleClusterMarkerPress = useCallback((item: ClusterMarkerItem) => {
+    if (identityRef.current !== renderIdentity) return;
     setSelectedUserId(null);
     setSelectedProfile(null);
     setProfileError(null);
@@ -2459,9 +2460,9 @@ export default function MapScreen() {
         },
       );
     }
-  }, []);
+  }, [renderIdentity]);
 
-  if (checkingAuth) {
+  if (checkingAuth || !identityReady) {
     return (
       <View style={styles.center}>
         <ActivityIndicator size="large" />
@@ -2488,10 +2489,11 @@ export default function MapScreen() {
   }
 
   const showBlockingLoader = !authed || hasPermission === null;
-  const showLocationOverlay =
-    hasPermission === true &&
-    (!gotFix || !myLocationForMarker || !effectiveMyUserId || !myMarkerRendered);
-  const showMapDataOverlay = mapDataLoading;
+  const showLocationOverlay = hasPermission === true && locationPending &&
+    !locationError && !currentUserLocation && (!gotFix || !myMarkerRendered);
+  const hasMapContent = sourceLocations.length > 0 || meetMarkers.length > 0 || !!currentUserLocation;
+  const showMapDataOverlay = mapDataLoading && !mapDataError;
+  const mapNotice = mapDataError || meetRefreshError || locationError;
 
   if (showBlockingLoader) {
     return (
@@ -2505,27 +2507,20 @@ export default function MapScreen() {
   if (hasPermission === false) {
     return (
       <View style={styles.center}>
-        <Text style={{ fontSize: 16 }}>Location permission denied.</Text>
+        <Text style={styles.mapNoticeText}>{locationError || "Location permission denied."}</Text>
+        <Pressable accessibilityRole="button" onPress={() => setLocationRetry((value) => value + 1)}>
+          <Text style={styles.mapNoticeAction}>Try again</Text>
+        </Pressable>
       </View>
     );
   }
 
   const displayName =
-    selectedProfile?.display_name ||
-    selectedProfile?.username ||
-    selectedProfile?.id?.slice(0, 8) ||
+    selectedProfile?.display_name?.trim() ||
+    selectedProfile?.username?.trim() ||
     "Cruizr user";
 
-  const initials = (
-    selectedProfile?.display_name ||
-    selectedProfile?.username ||
-    displayName
-  )
-    .split(" ")
-    .map((p) => p[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
+  const initials = getMarkerInitials(getProfileMarkerName(selectedProfile ?? undefined));
   const locationLabel = [selectedProfile?.city, selectedProfile?.state]
     .filter(Boolean)
     .join(", ");
@@ -2583,14 +2578,26 @@ export default function MapScreen() {
   return (
     <View style={{ flex: 1 }}>
       <MapView
+        key={`map-${myUserId}-${sessionEpoch}`}
         ref={mapRef}
         style={StyleSheet.absoluteFill}
         provider={Platform.OS === "android" ? PROVIDER_GOOGLE : undefined}
         initialRegion={region}
-        onMapReady={() => setMapReady(true)}
-        onRegionChange={handleRegionChange}
-        onRegionChangeComplete={handleRegionChangeComplete}
-      >
+        onMapReady={() => {
+          if (identityRef.current !== renderIdentity) return;
+          setMapReady(true);
+          if (currentUserLocation && !hasRequestedMeetTarget && !hasUserMovedMapRef.current &&
+              !selectedMeetIdRef.current && !selectedUserIdRef.current) {
+            followMyLocationOnMap({ latitude: currentUserLocation.lat, longitude: currentUserLocation.lng });
+          }
+        }}
+         onRegionChange={handleRegionChange}
+         onRegionChangeComplete={handleRegionChangeComplete}
+         onPanDrag={() => {
+           if (identityRef.current !== renderIdentity || isProgrammaticCameraMoveRef.current) return;
+           hasUserMovedMapRef.current = true;
+         }}
+       >
         <UserMarkerLayer
           userMarkerItems={userMarkerItems}
           profilesById={profilesById}
@@ -2599,45 +2606,34 @@ export default function MapScreen() {
           onUserMarkerPress={handleMarkerPress}
         />
 
-        {myLocationForMarker && effectiveMyUserId ? (
-          <Marker
-            key={`current-user-${mapReady ? "ready" : "pending"}-${clusterMarkerRedrawVersion}-${myLocationForMarker.updated_at ?? "location"}`}
+        {currentUserLocation && effectiveMyUserId ? (
+          <UserMapMarker
+            // MapKit can drop a sibling marker when the meet layer changes. Recreate
+            // the own marker on each visibility transition so native state cannot go stale.
+            key={`current-user-${effectiveMyUserId}-${sessionEpoch}-${meetMarkerRedrawVersion}-${mapReady ? "ready" : "pending"}`}
             identifier="current-user"
             coordinate={{
-              latitude: myLocationForMarker.lat,
-              longitude: myLocationForMarker.lng,
+              latitude: currentUserLocation.lat,
+              longitude: currentUserLocation.lng,
             }}
             centerOffset={{ x: 0, y: -32 }}
             zIndex={MY_USER_MARKER_Z_INDEX}
-            tracksViewChanges={!myMarkerRendered}
+            avatar={getProfileMarkerAvatar(profilesById[effectiveMyUserId], effectiveMyUserId)}
+            fresh={isFresh(currentUserLocation.updated_at, 2 * 60 * 1000)}
+            onReady={() => {
+              if (identityRef.current !== renderIdentity) return;
+              setMyMarkerRendered(true);
+            }}
             stopPropagation
-          >
-            <UserPinAvatar
-              uri={profilesById[effectiveMyUserId]?.photo_url ?? null}
-              initials={getMarkerInitials(
-                getProfileMarkerName(
-                  profilesById[effectiveMyUserId],
-                  effectiveMyUserId,
-                ),
-              )}
-              borderColor={getProfileMarkerBorderColor(
-                profilesById[effectiveMyUserId],
-              )}
-              fresh={isFresh(myLocationForMarker.updated_at, 2 * 60 * 1000)}
-              onLayout={() => {
-                setMyMarkerRendered(true);
-                setMyMarkerReady(true);
-              }}
-            />
-          </Marker>
+          />
         ) : null}
 
         <MeetMarkerLayer
           showMeetPins={showMeetPins}
           meetMarkers={meetMarkers}
           selectedMeetId={selectedMeetId}
-          meetMarkerRedrawVersion={clusterMarkerRedrawVersion}
-          meetMarkersTrackViewChanges={clusterMarkersTrackViewChanges}
+          meetMarkerRedrawVersion={meetMarkerRedrawVersion}
+          meetMarkersTrackViewChanges={meetMarkersTrackViewChanges}
           onMeetMarkerPress={handleMeetMarkerPress}
         />
 
@@ -2646,8 +2642,6 @@ export default function MapScreen() {
           profilesById={profilesById}
           currentUserLocation={currentUserLocation}
           clusterModeVersion={clusterModeVersion}
-          clusterMarkerRedrawVersion={clusterMarkerRedrawVersion}
-          clusterMarkersTrackViewChanges={clusterMarkersTrackViewChanges}
           onClusterMarkerPress={handleClusterMarkerPress}
         />
       </MapView>
@@ -2697,9 +2691,9 @@ export default function MapScreen() {
         </Pressable>
       </Animated.View>
 
-      {(showLocationOverlay || showMapDataOverlay) && (
+      {(showLocationOverlay || showMapDataOverlay || mapNotice ||
+        (account?.userId === myUserId && accessScope === "sandbox")) && (
         <View
-          pointerEvents="none"
           style={{
             position: "absolute",
             top: 14,
@@ -2719,12 +2713,17 @@ export default function MapScreen() {
               gap: 8,
             }}
           >
-            <ActivityIndicator size="small" color="#fff" />
-            <Text style={{ color: "#fff", fontWeight: "600" }}>
-              {showLocationOverlay
-                ? "Getting your location…"
-                : "Loading map data…"}
+            {(showLocationOverlay || showMapDataOverlay) && !mapNotice ? <ActivityIndicator size="small" color="#fff" /> : null}
+            <Text style={{ color: "#fff", fontWeight: "600", flexShrink: 1 }}>
+              {mapNotice || (showLocationOverlay
+                 ? "Getting your location…"
+                : showMapDataOverlay
+                  ? hasMapContent ? "Updating map data..." : "Loading map data..."
+                  : "Sandbox Premium is active. Meet visibility still follows account access.")}
             </Text>
+            {locationError ? <Pressable accessibilityRole="button" onPress={() => setLocationRetry((value) => value + 1)}>
+              <Text style={styles.mapNoticeAction}>Retry GPS</Text>
+            </Pressable> : null}
           </View>
         </View>
       )}
@@ -2929,7 +2928,7 @@ export default function MapScreen() {
               >
                 {visibleMeetAttendees.map((attendee) => {
                   const profile = attendee.profile;
-                  const name = getProfileMarkerName(profile ?? undefined, attendee.userId);
+                  const name = getProfileMarkerName(profile ?? undefined);
                   const avatar = getProfileMarkerAvatar(
                     profile ?? undefined,
                     attendee.userId,
@@ -3045,7 +3044,7 @@ export default function MapScreen() {
               <ScrollView>
                 {friendIds.map((friendId) => {
                   const profile = profilesById[friendId];
-                  const name = getProfileMarkerName(profile, friendId);
+                  const name = getProfileMarkerName(profile);
                   return (
                     <Pressable
                       key={friendId}
@@ -3520,7 +3519,11 @@ export default function MapScreen() {
               </View>
 
               <View style={styles.publicProfileCarsList}>
-                {!hasCars ? (
+                {carsLoading ? (
+                  <View style={styles.publicProfileLoadingRow}>
+                    <ActivityIndicator color="#fff" />
+                  </View>
+                ) : !hasCars ? (
                   <Text style={styles.publicProfileMutedText}>
                     No cars listed.
                   </Text>

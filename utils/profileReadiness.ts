@@ -18,6 +18,12 @@ export type UserMembershipFields = {
   user_id: string;
   plan: "free" | "premium";
   status: "active" | "inactive" | "cancelled" | "past_due" | "trialing";
+  provider: string | null;
+  billing_provider: string | null;
+  billing_environment: string | null;
+  billing_entitlement_id: string | null;
+  provider_product_id: string | null;
+  current_period_end: string | null;
 };
 
 export function hasMapProfileData(profile: MapProfileFields | null | undefined) {
@@ -93,7 +99,7 @@ export async function ensureMembershipExistsForProfile(uid: string) {
 
   const { data, error: selectError } = await supabase
     .from("user_memberships")
-    .select("id, user_id, plan, status")
+    .select("id, user_id, plan, status, provider, billing_provider, billing_environment, billing_entitlement_id, provider_product_id, current_period_end")
     .eq("user_id", uid)
     .maybeSingle<UserMembershipFields>();
 
@@ -122,7 +128,7 @@ export async function ensureMembershipExistsForProfile(uid: string) {
 
   const { data: ensured, error: ensuredError } = await supabase
     .from("user_memberships")
-    .select("id, user_id, plan, status")
+    .select("id, user_id, plan, status, provider, billing_provider, billing_environment, billing_entitlement_id, provider_product_id, current_period_end")
     .eq("user_id", uid)
     .maybeSingle<UserMembershipFields>();
 

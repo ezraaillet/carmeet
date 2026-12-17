@@ -10,6 +10,17 @@ const mapStyles = StyleSheet.create({
   },
   text: { fontSize: 18 },
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
+  mapNoticeText: {
+    color: colors.primary,
+    fontSize: 14,
+    textAlign: "center",
+    marginHorizontal: 24,
+  },
+  mapNoticeAction: {
+    color: colors.primary,
+    fontWeight: "800",
+    padding: 8,
+  },
 
   cardContainer: {
     position: "absolute",
@@ -439,6 +450,13 @@ const mapStyles = StyleSheet.create({
     justifyContent: "flex-start",
     overflow: "visible",
   },
+  userPinAvatarWrap: {
+    width: 54,
+    height: 52,
+    alignItems: "center",
+    justifyContent: "center",
+    position: "relative",
+  },
   userPinAvatarRing: {
     width: 48,
     height: 48,
@@ -466,6 +484,26 @@ const mapStyles = StyleSheet.create({
     color: "#fff",
     fontSize: 13,
     fontWeight: "800",
+  },
+  userPinPremiumBadge: {
+    position: "absolute",
+    top: -2,
+    right: 1,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#ef4444",
+    borderWidth: 2,
+    borderColor: "#111",
+    zIndex: 4,
+  },
+  userPinPremiumBadgeText: {
+    color: "#fff",
+    fontSize: 11,
+    lineHeight: 12,
+    fontWeight: "900",
   },
   userPinTail: {
     marginTop: -4,

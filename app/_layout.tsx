@@ -141,14 +141,16 @@ function StartupSplash() {
   );
 }
 function RootLayoutInner() {
-  const { refresh, myMarkerReady } = useMapData();
+  const { refresh, authHydrated: authChecked, sessionEpoch,
+    myUserId: userId, myEmail: authedEmail } = useMapData();
   const { hydrated: accountHydrated } = useUserAccount();
 
 
-  const [authChecked, setAuthChecked] = useState(false);
-  const [initialAppReady, setInitialAppReady] = useState(false);
-  const [authedEmail, setAuthedEmail] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string | null>(null);
+  const [readyEpoch, setReadyEpoch] = useState<number | null>(null);
+  const identityEpochRef = useRef(sessionEpoch);
+  identityEpochRef.current = sessionEpoch;
+  const emailRef = useRef(authedEmail);
+  emailRef.current = authedEmail;
   const [isModerator, setIsModerator] = useState(false);
 
   const [pendingRequests, setPendingRequests] = useState<FriendRequest[]>([]);
@@ -159,6 +161,18 @@ function RootLayoutInner() {
   const [notifLoading, setNotifLoading] = useState(false);
   const [notifError, setNotifError] = useState<string | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [inboxEpoch, setInboxEpoch] = useState(sessionEpoch);
+
+  useEffect(() => {
+    setPendingRequests([]);
+    setMeetInvitations([]);
+    setPendingCount(0);
+    setNotifOpen(false);
+    setNotifLoading(false);
+    setNotifError(null);
+    setActionLoadingId(null);
+    setInboxEpoch(sessionEpoch);
+  }, [sessionEpoch]);
 
   const ensureProfileAndMembership = useCallback(async (uid: string, email?: string | null) => {
     try {
@@ -167,44 +181,6 @@ function RootLayoutInner() {
       console.warn("ensure profile/membership exists error:", error?.message ?? error);
     }
   }, []);
-
-  // Track auth
-  useEffect(() => {
-    (async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-
-      setAuthedEmail(user?.email ?? null);
-      setUserId(user?.id ?? null);
-
-      if (user?.id) {
-        await ensureProfileAndMembership(user.id, user.email ?? null);
-      }
-
-      setAuthChecked(true);
-
-    })();
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      const user = session?.user ?? null;
-      setInitialAppReady(false);
-
-      void (async () => {
-        setAuthedEmail(user?.email ?? null);
-        setUserId(user?.id ?? null);
-
-        if (user?.id) {
-          await ensureProfileAndMembership(user.id, user.email ?? null);
-        }
-
-        setAuthChecked(true);
-      })();
-
-    });
-
-    return () => sub.subscription.unsubscribe();
-  }, [ensureProfileAndMembership]);
 
   useEffect(() => {
     let cancelled = false;
@@ -228,6 +204,8 @@ function RootLayoutInner() {
 
   // Fetch pending requests list + count
   const fetchPendingRequests = useCallback(async () => {
+    const epoch = sessionEpoch;
+    if (identityEpochRef.current !== epoch) return;
     if (!userId) {
       setPendingRequests([]);
       setMeetInvitations([]);
@@ -255,6 +233,7 @@ function RootLayoutInner() {
           .order("created_at", { ascending: false }),
       ]);
 
+    if (identityEpochRef.current !== epoch) return;
     const invitationNotifications = invitationError
       ? []
       : (invitationRows ?? [])
@@ -285,6 +264,7 @@ function RootLayoutInner() {
           .select("id, username, display_name, photo_url")
           .in("id", requesterIds);
 
+        if (identityEpochRef.current !== epoch) return;
         if (profileError) {
           setNotifError(profileError.message);
         } else {
@@ -307,17 +287,19 @@ function RootLayoutInner() {
     }
 
     setNotifLoading(false);
-  }, [userId]);
+  }, [userId, sessionEpoch]);
 
   async function respondToMeetInvitation(
     meetId: string,
     status: "accepted" | "declined",
   ) {
-    if (!userId) return;
+    const epoch = sessionEpoch;
+    if (!userId || identityEpochRef.current !== epoch) return;
     const { error } = await supabase.rpc("respond_meet_invitation", {
       p_meet_id: meetId,
       p_status: status,
     });
+    if (identityEpochRef.current !== epoch) return;
     if (error) {
       setNotifError(error.message);
       return;
@@ -344,6 +326,7 @@ function RootLayoutInner() {
   useEffect(() => {
     const responseSubscription =
       Notifications.addNotificationResponseReceivedListener((response) => {
+        if (identityEpochRef.current !== sessionEpoch) return;
         const data = response.notification.request.content.data as {
           meet_id?: string;
           user_id?: string;
@@ -369,37 +352,45 @@ function RootLayoutInner() {
       });
 
     return () => responseSubscription.remove();
-  }, [fetchPendingRequests]);
+  }, [fetchPendingRequests, sessionEpoch]);
 
-  // Bootstrap account, map data, meets, profiles, and pending requests before showing the app.
+  // Only an identity transition restarts startup. GPS/marker layout belongs to MapScreen.
   useEffect(() => {
     let cancelled = false;
+    if (!authChecked || !accountHydrated) return;
+    const epoch = sessionEpoch;
+    const finish = () => {
+      if (!cancelled && identityEpochRef.current === epoch) setReadyEpoch(epoch);
+    };
+    // Offline or stalled requests must not hide every tab indefinitely.
+    const timeout = setTimeout(finish, 8000);
 
     async function bootstrapInitialAppData() {
-      if (!authChecked || !accountHydrated) return;
-
-      setInitialAppReady(false);
-
-    if (!userId) {
-      setPendingRequests([]);
-      setMeetInvitations([]);
-      setPendingCount(0);
-        setNotifOpen(false);
-        await refresh(null);
-        if (!cancelled) setInitialAppReady(true);
-        return;
+      try {
+        if (!userId) {
+          await refresh(null);
+          return;
+        }
+        await ensureProfileAndMembership(userId, emailRef.current);
+        if (cancelled || identityEpochRef.current !== epoch) return;
+        await Promise.all([fetchPendingRequests(), refresh(userId)]);
+      } catch (error: unknown) {
+        if (!cancelled && identityEpochRef.current === epoch) {
+          console.warn("App startup refresh failed:", error);
+        }
+      } finally {
+        finish();
+        clearTimeout(timeout);
       }
-
-      await Promise.all([fetchPendingRequests(), refresh(userId)]);
-      if (!cancelled) setInitialAppReady(true);
     }
 
     void bootstrapInitialAppData();
 
     return () => {
       cancelled = true;
+      clearTimeout(timeout);
     };
-  }, [accountHydrated, authChecked, userId, fetchPendingRequests, refresh]);
+  }, [accountHydrated, authChecked, sessionEpoch, userId, fetchPendingRequests, refresh, ensureProfileAndMembership]);
 
   // Realtime updates for friend requests
   useEffect(() => {
@@ -449,7 +440,7 @@ function RootLayoutInner() {
 
 
   function openNotifications() {
-    if (!userId) return;
+    if (!userId || identityEpochRef.current !== sessionEpoch) return;
     setNotifOpen(true);
     fetchPendingRequests();
   }
@@ -476,7 +467,8 @@ function RootLayoutInner() {
     requestId: string,
     newStatus: "accepted" | "rejected"
   ) {
-    if (!userId) return;
+    const epoch = sessionEpoch;
+    if (!userId || identityEpochRef.current !== epoch) return;
     setActionLoadingId(requestId);
     setNotifError(null);
 
@@ -489,6 +481,7 @@ function RootLayoutInner() {
       const { error } = await supabase.rpc(rpcName, {
         p_request_id: requestId,
       });
+      if (identityEpochRef.current !== epoch) return;
 
       if (error) {
         setNotifError(error.message);
@@ -502,9 +495,13 @@ function RootLayoutInner() {
       // @ts-ignore
       await refresh(userId);
     } finally {
-      setActionLoadingId(null);
+      if (identityEpochRef.current === epoch) setActionLoadingId(null);
     }
   }
+
+  // Hide the previous inbox on the transition render, before reset effects run.
+  const inboxCurrent = inboxEpoch === sessionEpoch;
+  const visiblePendingCount = inboxCurrent ? pendingCount : 0;
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.black }}>
@@ -539,10 +536,10 @@ function RootLayoutInner() {
                 size={24}
                 color={colors.primary}
               />
-              {pendingCount > 0 && (
+              {visiblePendingCount > 0 && (
                 <View style={styles.badge}>
                   <Text style={styles.badgeText}>
-                    {pendingCount > 9 ? "9+" : pendingCount}
+                    {visiblePendingCount > 9 ? "9+" : visiblePendingCount}
                   </Text>
                 </View>
               )}
@@ -626,20 +623,20 @@ function RootLayoutInner() {
         </Tabs>
 
       <NotificationsOverlay
-          open={notifOpen}
+          open={inboxCurrent && notifOpen}
           onClose={closeNotifications}
-        pendingRequests={pendingRequests}
-        meetInvitations={meetInvitations}
-          loading={notifLoading}
-          error={notifError}
-          actionLoadingId={actionLoadingId}
+        pendingRequests={inboxCurrent ? pendingRequests : []}
+        meetInvitations={inboxCurrent ? meetInvitations : []}
+          loading={inboxCurrent && notifLoading}
+          error={inboxCurrent ? notifError : null}
+          actionLoadingId={inboxCurrent ? actionLoadingId : null}
           onRespond={handleRespond}
         onOpenProfile={openRequesterProfile}
         onRespondToMeet={respondToMeetInvitation}
         />
       </View>
 
-      {!initialAppReady || (Boolean(userId) && !myMarkerReady) ? (
+      {readyEpoch !== sessionEpoch ? (
         <StartupSplash />
       ) : null}
     </View>

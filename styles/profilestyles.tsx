@@ -263,6 +263,70 @@ const profileStyles = StyleSheet.create({
     marginHorizontal: 16,
   },
 
+  carsManagerCard: {
+    minHeight: 72,
+    marginBottom: 18,
+    padding: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: "rgba(239, 68, 68, 0.45)",
+    backgroundColor: colors.charcoal,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  carsManagerCardPressed: {
+    opacity: 0.78,
+    backgroundColor: colors.gunmetal,
+  },
+
+  carsManagerIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 13,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(239, 68, 68, 0.14)",
+  },
+
+  carsManagerCopy: {
+    flex: 1,
+    gap: 3,
+  },
+
+  carsManagerTitle: {
+    color: colors.offwhite,
+    fontSize: 15,
+    fontWeight: "800",
+  },
+
+  carsManagerSubtitle: {
+    color: colors.silver,
+    fontSize: 12,
+  },
+
+  carsManagerStack: {
+    gap: 12,
+  },
+
+  carsManagerButton: {
+    minHeight: 48,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  carsManagerSecondary: {
+    backgroundColor: colors.gunmetal,
+    borderColor: colors.steel,
+  },
+
+  carsManagerButtonText: {
+    color: colors.offwhite,
+    textAlign: "center",
+    flexShrink: 1,
+  },
+
   carsHeaderRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -537,6 +601,239 @@ const profileStyles = StyleSheet.create({
     marginBottom: 14,
   },
 
+  subscriptionStatus: {
+    color: colors.offwhite,
+    fontSize: 22,
+    fontWeight: "800",
+  },
+
+  subscriptionHero: {
+    minHeight: 154,
+    padding: 18,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "rgba(239, 68, 68, 0.58)",
+    backgroundColor: "#2a0b0b",
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 14,
+  },
+
+  subscriptionHeroIcon: {
+    width: 52,
+    height: 52,
+    borderRadius: 17,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.primary,
+  },
+
+  subscriptionHeroCopy: {
+    flex: 1,
+    gap: 5,
+  },
+
+  subscriptionEyebrow: {
+    color: "#fca5a5",
+    fontSize: 11,
+    fontWeight: "900",
+    letterSpacing: 1.5,
+  },
+
+  subscriptionHeroTitle: {
+    color: colors.offwhite,
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: "900",
+  },
+
+  subscriptionHeroSubtitle: {
+    color: "#fecaca",
+    fontSize: 13,
+    lineHeight: 19,
+  },
+
+  subscriptionStatusCard: {
+    minHeight: 74,
+    marginBottom: 16,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.gunmetal,
+    backgroundColor: colors.black,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  subscriptionStatusIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.gunmetal,
+  },
+
+  subscriptionStatusCopy: {
+    flex: 1,
+    gap: 2,
+  },
+
+  subscriptionStatusLabel: {
+    color: colors.silver,
+    fontSize: 10,
+    fontWeight: "900",
+    letterSpacing: 1.1,
+  },
+
+  subscriptionFreeStatus: {
+    color: colors.offwhite,
+    fontSize: 22,
+    fontWeight: "800",
+  },
+
+  subscriptionBenefitsHeader: {
+    marginBottom: 10,
+    gap: 3,
+  },
+
+  subscriptionBenefitsTitle: {
+    color: colors.offwhite,
+    fontSize: 17,
+    fontWeight: "900",
+  },
+
+  subscriptionBenefitsSubtitle: {
+    color: colors.silver,
+    fontSize: 12,
+  },
+
+  subscriptionFeatureGrid: {
+    gap: 8,
+    marginBottom: 18,
+  },
+
+  subscriptionFeatureCard: {
+    minHeight: 66,
+    padding: 10,
+    borderRadius: 11,
+    borderWidth: 1,
+    borderColor: colors.gunmetal,
+    backgroundColor: colors.black,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+
+  subscriptionFeatureIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(239, 68, 68, 0.14)",
+  },
+
+  subscriptionFeatureTitle: {
+    width: 132,
+    color: colors.offwhite,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "800",
+  },
+
+  subscriptionFeatureDescription: {
+    flex: 1,
+    color: colors.silver,
+    fontSize: 11,
+    lineHeight: 15,
+  },
+
+  subscriptionBestValueRow: {
+    minHeight: 24,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+  },
+
+  subscriptionBestValueText: {
+    color: colors.primary,
+    fontSize: 10,
+    fontWeight: "900",
+    letterSpacing: 1,
+  },
+
+  subscriptionActions: {
+    gap: 12,
+  },
+
+  subscriptionManagement: {
+    marginTop: 12,
+  },
+
+  subscriptionButton: {
+    minHeight: 48,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+
+  subscriptionPurchaseButton: {
+    borderWidth: 1,
+    borderColor: "#fca5a5",
+    shadowColor: colors.primary,
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 3,
+  },
+
+  subscriptionSecondaryButton: {
+    backgroundColor: colors.gunmetal,
+    borderColor: colors.steel,
+  },
+
+  subscriptionButtonText: {
+    color: colors.offwhite,
+    textAlign: "center",
+    flexShrink: 1,
+  },
+
+  subscriptionFinePrint: {
+    color: colors.silver,
+    fontSize: 11,
+    lineHeight: 16,
+    textAlign: "center",
+  },
+
+  subscriptionLegalRow: {
+    minHeight: 48,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 9,
+  },
+
+  subscriptionLegalPressable: {
+    minHeight: 48,
+    justifyContent: "center",
+    borderRadius: 8,
+    backgroundColor: colors.gunmetal,
+  },
+
+  subscriptionLegalText: {
+    minHeight: 48,
+    paddingVertical: 15,
+    color: colors.offwhite,
+    fontSize: 12,
+    textDecorationLine: "underline",
+  },
+
+  subscriptionLegalDot: {
+    color: colors.steel,
+  },
+
   sectionActionButton: {
     flex: 1,
     alignItems: "center",
@@ -552,6 +849,141 @@ const profileStyles = StyleSheet.create({
 
   settingsHelperText: {
     marginTop: 8,
+  },
+
+  locationPermissionCallout: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "rgba(239, 68, 68, 0.45)",
+    backgroundColor: "rgba(239, 68, 68, 0.1)",
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 10,
+  },
+
+  locationPermissionCopy: {
+    flex: 1,
+    gap: 9,
+  },
+
+  locationPermissionText: {
+    color: colors.offwhite,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+
+  locationPermissionButton: {
+    alignSelf: "flex-start",
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: colors.primary,
+  },
+
+  locationPermissionButtonText: {
+    color: "#fff",
+    fontWeight: "800",
+    fontSize: 12,
+  },
+
+  accountIdentityCard: {
+    minHeight: 76,
+    padding: 14,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.gunmetal,
+    backgroundColor: colors.charcoal,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  accountIdentityIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(239, 68, 68, 0.14)",
+  },
+
+  accountIdentityCopy: {
+    flex: 1,
+    gap: 3,
+  },
+
+  accountIdentityTitle: {
+    color: colors.silver,
+    fontSize: 12,
+    fontWeight: "700",
+  },
+
+  accountIdentityEmail: {
+    color: colors.offwhite,
+    fontSize: 15,
+    fontWeight: "800",
+  },
+
+  accountActionsCard: {
+    gap: 10,
+  },
+
+  accountActionRow: {
+    minHeight: 70,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.gunmetal,
+    backgroundColor: colors.charcoal,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+  },
+
+  accountActionRowDanger: {
+    borderColor: "rgba(239, 68, 68, 0.45)",
+    backgroundColor: "rgba(239, 68, 68, 0.08)",
+  },
+
+  accountActionRowPressed: {
+    opacity: 0.78,
+    backgroundColor: colors.gunmetal,
+  },
+
+  accountActionIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: colors.gunmetal,
+  },
+
+  accountActionIconDanger: {
+    backgroundColor: "rgba(239, 68, 68, 0.14)",
+  },
+
+  accountActionCopy: {
+    flex: 1,
+    gap: 3,
+  },
+
+  accountActionTitle: {
+    color: colors.offwhite,
+    fontSize: 15,
+    fontWeight: "800",
+  },
+
+  accountActionTitleDanger: {
+    color: colors.primary,
+  },
+
+  accountActionSubtitle: {
+    color: colors.silver,
+    fontSize: 12,
+    lineHeight: 17,
   },
 
   signOutWrap: {

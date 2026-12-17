@@ -1,5 +1,6 @@
 import * as ImagePicker from "expo-image-picker";
 import * as Location from "expo-location";
+import { uuid } from "expo-modules-core";
 
 import {
   ActivityIndicator,
@@ -14,7 +15,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { colors } from "@/styles/themes";
@@ -24,6 +25,10 @@ import { supabase } from "@/database/supabase";
 import { useFocusEffect } from "@react-navigation/native";
 import { useMapData } from "@/components/MapDataProvider";
 import { useUserAccount } from "@/components/UserAccountProvider";
+import {
+  clearPendingCreation, isCreatedMeet, isDefiniteCreationFailure,
+  loadPendingCreation, savePendingCreation, type PendingCreation,
+} from "@/features/meets/pendingCreation";
 
 type MeetCoordinates = {
   latitude: number;
@@ -136,10 +141,29 @@ function formatTimeOption(value: string) {
 
 export default function CreateScreen() {
   const { myUserId, refreshMeets } = useMapData();
-  const { account, isPremium, refreshAccount } = useUserAccount();
-  const effectiveUserId = myUserId ?? account?.userId ?? null;
+  const { account, isPremium, accessScope, refreshAccount } = useUserAccount();
+  const effectiveUserId = myUserId && account?.userId && myUserId !== account.userId
+    ? null : myUserId ?? account?.userId ?? null;
+  const identity = JSON.stringify([myUserId, account?.userId]);
+  const [recoveryEpoch, setRecoveryEpoch] = useState(0);
+  const owner = useMemo(() => ({ identity, recoveryEpoch, active: true, ready: false }), [identity, recoveryEpoch]);
+  const currentOwner = useRef(owner);
+  if (currentOwner.current !== owner) {
+    currentOwner.current.active = false;
+    currentOwner.current = owner;
+  }
+  const ownerReady = owner.ready;
+  const focused = useRef(true);
+  const [recovering, setRecovering] = useState(true);
+  const [hasPendingAttempt, setHasPendingAttempt] = useState(false);
 
   const [saving, setSaving] = useState(false);
+  const submitting = useRef(false);
+  const creationAttempt = useRef<PendingCreation | null>(null);
+  const unconfirmedDispatch = useRef(false);
+  const navigatingAfterCreation = useRef(false);
+  const navigationBlurred = useRef(false);
+  const [createdMeetReady, setCreatedMeetReady] = useState(false);
   const [locating, setLocating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -174,55 +198,29 @@ export default function CreateScreen() {
     [calendarDays],
   );
 
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-
-      (async () => {
-        const { data } = await supabase.auth.getUser();
-        if (active && !data.user) {
-          router.replace("/auth?redirectTo=/create");
-        }
-      })();
-
-      return () => {
-        active = false;
-      };
-    }, []),
-  );
-
-  const canSubmit = useMemo(() => {
-    return (
-      Boolean(title.trim()) &&
-      Boolean(locationName.trim()) &&
-      (Boolean(address.trim()) || Boolean(coordinates)) &&
-      Boolean(selectedDate) &&
-      Boolean(startTime.trim()) &&
-      !saving &&
-      !coverUploading
-    );
-  }, [
-    address,
-    coordinates,
-    coverUploading,
-    locationName,
-    saving,
-    selectedDate,
-    startTime,
-    title,
-  ]);
-
-  function resetCreateMeetForm() {
-    const nextDefaultDate = defaultMeetDate();
-
+  useEffect(() => {
+    owner.active = true;
+    owner.ready = false;
+    submitting.current = false;
+    creationAttempt.current = null;
+    unconfirmedDispatch.current = false;
+    navigatingAfterCreation.current = false;
+    navigationBlurred.current = false;
+    setSaving(false);
+    setRecovering(true);
+    setHasPendingAttempt(false);
+    setCreatedMeetReady(false);
+    setLocating(false);
+    setCoverUploading(false);
+    const date = defaultMeetDate();
     setTitle("");
     setDescription("");
     setLocationName("");
     setAddress("");
     setCoordinates(null);
     setCoverImageUrl(null);
-    setSelectedDate(nextDefaultDate);
-    setVisibleMonth(monthStartForKey(nextDefaultDate));
+    setSelectedDate(date);
+    setVisibleMonth(monthStartForKey(date));
     setStartTime("19:00");
     setEndTime("");
     setOpenTimePicker(null);
@@ -230,6 +228,108 @@ export default function CreateScreen() {
     setMaxAttendees("");
     setIsPublic(true);
     setError(null);
+    let active = true;
+    if (effectiveUserId) {
+      void loadPendingCreation(effectiveUserId).then((attempt) => {
+        if (!active || currentOwner.current !== owner) return;
+        creationAttempt.current = attempt;
+        unconfirmedDispatch.current = !!attempt && !attempt.created;
+        setHasPendingAttempt(!!attempt);
+        setCreatedMeetReady(!!attempt?.created);
+        if (attempt) {
+          const p = attempt.payload;
+          const start = new Date(p.p_start_time);
+          const time = (value: Date) => `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;
+          setTitle(p.p_title);
+          setDescription(p.p_description ?? "");
+          setLocationName(p.p_location_name);
+          setAddress(p.p_address ?? "");
+          setCoordinates({ latitude: p.p_latitude, longitude: p.p_longitude });
+          setCoverImageUrl(p.p_cover_image_url);
+          setSelectedDate(localDateKey(start));
+          setVisibleMonth(monthStartForKey(localDateKey(start)));
+          setStartTime(time(start));
+          setEndTime(p.p_end_time ? time(new Date(p.p_end_time)) : "");
+          setMaxAttendees(p.p_max_attendees === null ? "" : String(p.p_max_attendees));
+          setIsPublic(p.p_is_public);
+        }
+        owner.ready = true;
+        setRecovering(false);
+      }).catch((failure: unknown) => {
+        if (active && currentOwner.current === owner) {
+          setError(failure instanceof Error ? failure.message : "Could not recover saved creation. Please try again.");
+          setRecovering(false);
+        }
+      });
+    }
+    return () => { active = false; owner.active = false; owner.ready = false; };
+  }, [owner, effectiveUserId, recoveryEpoch]);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      focused.current = true;
+      // Only an actual blur after navigation permits an intentional new draft.
+      if (navigationBlurred.current) {
+        navigationBlurred.current = false;
+        setRecoveryEpoch(value => value + 1);
+      }
+
+      const focusOwner = currentOwner.current;
+      (async () => {
+        const { data } = await supabase.auth.getUser();
+        if (active && focusOwner.active && currentOwner.current === focusOwner && !data.user) {
+          router.replace("/auth?redirectTo=/create");
+        }
+      })().catch(() => {});
+
+      return () => {
+        active = false;
+        focused.current = false;
+        const attempt = creationAttempt.current;
+        if (navigatingAfterCreation.current && attempt?.created) {
+          navigationBlurred.current = true;
+          void clearPendingCreation(attempt.ownerId, attempt.payload.p_request_id, () => true).catch(() => {});
+        }
+      };
+    }, []),
+  );
+
+  const canSubmit = useMemo(() => {
+    return (
+      (hasPendingAttempt || (
+        Boolean(title.trim()) &&
+        Boolean(locationName.trim()) &&
+        (Boolean(address.trim()) || Boolean(coordinates)) &&
+        Boolean(selectedDate) &&
+        Boolean(startTime.trim())
+      )) &&
+      !saving &&
+      !recovering && ownerReady &&
+      !coverUploading &&
+      !locating
+    );
+  }, [
+    address,
+    coordinates,
+    coverUploading,
+    hasPendingAttempt,
+    recovering,
+    ownerReady,
+    locating,
+    locationName,
+    saving,
+    selectedDate,
+    startTime,
+    title,
+  ]);
+
+  function isCurrentOwner() {
+    return ownerReady && owner.active && currentOwner.current === owner;
+  }
+  const editingDisabled = saving || recovering || !ownerReady || hasPendingAttempt;
+  function edit(change: () => void) {
+    if (isCurrentOwner() && owner.ready && !submitting.current && !creationAttempt.current) change();
   }
   async function uploadMeetCoverImage(
     asset: ImagePicker.ImagePickerAsset,
@@ -255,9 +355,10 @@ export default function CreateScreen() {
   }
 
   async function pickMeetCoverImage() {
-    if (!effectiveUserId || coverUploading) return;
+    if (!isCurrentOwner() || !owner.ready || !effectiveUserId || coverUploading || submitting.current || creationAttempt.current) return;
 
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!isCurrentOwner()) return;
     if (!permission.granted) {
       Alert.alert(
         "Photo access needed",
@@ -273,6 +374,7 @@ export default function CreateScreen() {
       quality: 0.85,
     });
 
+    if (!isCurrentOwner() || submitting.current || creationAttempt.current) return;
     if (result.canceled || !result.assets[0]) return;
 
     setCoverUploading(true);
@@ -281,17 +383,19 @@ export default function CreateScreen() {
         result.assets[0],
         effectiveUserId,
       );
-      setCoverImageUrl(uploadedUrl);
+      if (isCurrentOwner()) setCoverImageUrl(uploadedUrl);
     } catch (e: any) {
-      Alert.alert("Could not upload cover", e?.message ?? "Try again.");
+      if (isCurrentOwner()) Alert.alert("Could not upload cover", e?.message ?? "Try again.");
     } finally {
-      setCoverUploading(false);
+      if (isCurrentOwner()) setCoverUploading(false);
     }
   }
   async function useCurrentLocation() {
+    if (!isCurrentOwner() || !owner.ready || submitting.current || creationAttempt.current) return;
     setLocating(true);
     try {
       const perm = await Location.requestForegroundPermissionsAsync();
+      if (!isCurrentOwner()) return;
       if (perm.status !== "granted") {
         Alert.alert(
           "Location needed",
@@ -304,21 +408,24 @@ export default function CreateScreen() {
         accuracy: Location.Accuracy.Balanced,
       });
 
+      if (!isCurrentOwner()) return;
       setCoordinates({
         latitude: pos.coords.latitude,
         longitude: pos.coords.longitude,
       });
       if (!locationName.trim()) setLocationName("Current location");
     } catch (e: any) {
-      Alert.alert("Could not get location", e?.message ?? "Try again.");
+      if (isCurrentOwner()) Alert.alert("Could not get location", e?.message ?? "Try again.");
     } finally {
-      setLocating(false);
+      if (isCurrentOwner()) setLocating(false);
     }
   }
 
   function pickDate(dateKey: string) {
-    setSelectedDate(dateKey);
-    setVisibleMonth(monthStartForKey(dateKey));
+    edit(() => {
+      setSelectedDate(dateKey);
+      setVisibleMonth(monthStartForKey(dateKey));
+    });
   }
 
   const todayKey = localDateKey(new Date());
@@ -338,127 +445,134 @@ export default function CreateScreen() {
   }`;
 
   async function createMeet() {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    const ownerId = user?.id ?? null;
-    if (!ownerId) {
-      setError("You must be signed in to create a meet.");
-      return;
-    }
-
-    const latestAccount = await refreshAccount(
-      ownerId,
-      user?.email ?? account?.email ?? null,
-    );
-    if (!latestAccount?.isPremium) return;
-
-    setError(null);
-
-    const parsedStart = combineDateAndTime(selectedDate, startTime);
-    const parsedEnd = endTime
-      ? combineDateAndTime(selectedDate, endTime)
-      : null;
-    const parsedMax = maxAttendees.trim()
-      ? Number.parseInt(maxAttendees.trim(), 10)
-      : null;
-
-    if (!title.trim() || !locationName.trim()) {
-      setError("Title and location name are required.");
-      return;
-    }
-
-    if (!address.trim() && !coordinates) {
-      setError("Address is required unless you use current location.");
-      return;
-    }
-
-    if (!parsedStart) {
-      setError("Choose a valid date and start time.");
-      return;
-    }
-
-    if (endTime && !parsedEnd) {
-      setError("Choose a valid end time.");
-      return;
-    }
-
-    if (
-      parsedEnd &&
-      new Date(parsedEnd).getTime() <= new Date(parsedStart).getTime()
-    ) {
-      setError("End time must be after the start time.");
-      return;
-    }
-
-    if (parsedMax !== null && (!Number.isFinite(parsedMax) || parsedMax <= 0)) {
-      setError("Max attendees must be a positive number.");
-      return;
-    }
-
+    // React state alone cannot reject two taps from the same render.
+    if (!isCurrentOwner() || !owner.ready || !focused.current || submitting.current || coverUploading || locating) return;
+    submitting.current = true;
     setSaving(true);
+    setError(null);
+    let navigationStarted = false;
+    let rpcDispatched = false;
+    let hadUnconfirmedDispatch = false;
+    try {
+      const { data: { user }, error: authError } = await supabase.auth.getUser();
+      if (!isCurrentOwner()) return;
+      if (authError) throw authError;
+      if (!user) throw new Error("You must be signed in to create a meet.");
+      const ownerId = user.id;
+      if (ownerId !== effectiveUserId) throw new Error("Your account changed. Please try again.");
 
-    let resolvedCoordinates = coordinates;
-    if (!resolvedCoordinates) {
-      const geocodeQuery = [address.trim(), locationName.trim()]
-        .filter(Boolean)
-        .join(" ");
-      const geocodeResults = await Location.geocodeAsync(geocodeQuery);
-      const firstResult = geocodeResults[0];
+      let attempt = creationAttempt.current;
+      if (attempt && attempt.ownerId !== ownerId) throw new Error("Your account changed. Please try again.");
+      if (!attempt?.created) {
+        const latestAccount = await refreshAccount(ownerId, user.email ?? account?.email ?? null);
+        if (!isCurrentOwner()) return;
+        if (!latestAccount?.isPremium) throw new Error("Premium access could not be verified. Please try again.");
 
-      if (!firstResult) {
-        setError("Could not find that address. Try a more specific address.");
-        setSaving(false);
-        return;
+        if (!attempt) {
+          const parsedStart = combineDateAndTime(selectedDate, startTime);
+          const parsedEnd = endTime ? combineDateAndTime(selectedDate, endTime) : null;
+          const parsedMax = maxAttendees.trim() ? Number(maxAttendees.trim()) : null;
+          if (!title.trim() || !locationName.trim()) throw new Error("Title and location name are required.");
+          if (!address.trim() && !coordinates) throw new Error("Address is required unless you use current location.");
+          if (!parsedStart) throw new Error("Choose a valid date and start time.");
+          if (endTime && !parsedEnd) throw new Error("Choose a valid end time.");
+          if (parsedEnd && Date.parse(parsedEnd) <= Date.parse(parsedStart)) throw new Error("End time must be after the start time.");
+          if (parsedMax !== null && (!Number.isSafeInteger(parsedMax) || parsedMax <= 0)) throw new Error("Max attendees must be a positive whole number.");
+
+          let resolvedCoordinates = coordinates;
+          if (!resolvedCoordinates) {
+            const [firstResult] = await Location.geocodeAsync([address.trim(), locationName.trim()].filter(Boolean).join(" "));
+            if (!isCurrentOwner()) return;
+            if (!firstResult) throw new Error("Could not find that address. Try a more specific address.");
+            resolvedCoordinates = { latitude: firstResult.latitude, longitude: firstResult.longitude };
+          }
+          if (!Number.isFinite(resolvedCoordinates.latitude) || Math.abs(resolvedCoordinates.latitude) > 90 ||
+            !Number.isFinite(resolvedCoordinates.longitude) || Math.abs(resolvedCoordinates.longitude) > 180) {
+            throw new Error("Choose a valid location.");
+          }
+          attempt = { version: 1, ownerId, status: "pending", created: null, payload: {
+            p_title: title.trim(), p_description: description.trim() || null,
+            p_cover_image_url: coverImageUrl, p_location_name: locationName.trim(), p_address: address.trim() || null,
+            p_latitude: resolvedCoordinates.latitude, p_longitude: resolvedCoordinates.longitude,
+            p_start_time: parsedStart, p_end_time: parsedEnd, p_is_public: isPublic, p_max_attendees: parsedMax,
+            p_request_id: uuid.v4(),
+          } };
+        }
+        // No dispatch is allowed until the exact request has durable local recovery.
+        creationAttempt.current = attempt;
+        setHasPendingAttempt(true);
+        attempt = await savePendingCreation(attempt, isCurrentOwner);
+        if (!isCurrentOwner() || !attempt) return;
+        creationAttempt.current = attempt;
+        setCreatedMeetReady(!!attempt.created);
+        if (!attempt.created) {
+          const { data: current, error: sessionError } = await supabase.auth.getSession();
+          if (!isCurrentOwner()) return;
+          if (sessionError) throw sessionError;
+          if (current.session?.user.id !== ownerId || !current.session.access_token) throw new Error("Your account changed. Please try again.");
+          hadUnconfirmedDispatch = unconfirmedDispatch.current;
+          unconfirmedDispatch.current = true;
+          rpcDispatched = true;
+          // Pin the checked session: the shared client may resolve another token
+          // between this check and its asynchronous HTTP dispatch.
+          const { data, error: insertError } = await supabase.rpc("create_meet", attempt.payload)
+            .setHeader("Authorization", `Bearer ${current.session.access_token}`);
+          if (!isCurrentOwner()) return;
+          if (insertError) throw insertError;
+          if (!isCreatedMeet(data)) {
+            throw new Error("Creation could not be confirmed. Retry to check the same request.");
+          }
+          attempt = { ...attempt, status: "created", created: {
+            id: data.id, latitude: data.latitude, longitude: data.longitude,
+          } };
+          creationAttempt.current = attempt;
+          setCreatedMeetReady(true);
+        }
       }
 
-      resolvedCoordinates = {
-        latitude: firstResult.latitude,
-        longitude: firstResult.longitude,
-      };
-      setCoordinates(resolvedCoordinates);
+      // A post-commit refresh/navigation failure retries completion, never INSERT.
+      await savePendingCreation(attempt, isCurrentOwner);
+      if (!isCurrentOwner()) return;
+      const created = attempt.created!;
+      await refreshMeets(ownerId);
+      if (!isCurrentOwner()) return;
+      const { data: current, error: sessionError } = await supabase.auth.getSession();
+      if (!isCurrentOwner() || !focused.current) return;
+      if (sessionError) throw sessionError;
+      if (current.session?.user.id !== ownerId) throw new Error("Your account changed. Please try again.");
+      navigatingAfterCreation.current = true;
+      router.navigate({ pathname: "/map", params: {
+        focusMeetId: created.id, latitude: String(created.latitude), longitude: String(created.longitude),
+      } });
+      navigationStarted = true;
+    } catch (failure: unknown) {
+      if (!isCurrentOwner()) return;
+      const attempt = creationAttempt.current;
+      // A rejected replay cannot disprove a previous unknown commit.
+      if (rpcDispatched && !hadUnconfirmedDispatch && attempt && !attempt.created && isDefiniteCreationFailure(failure)) {
+        unconfirmedDispatch.current = false;
+        try {
+          const cleared = await clearPendingCreation(attempt.ownerId, attempt.payload.p_request_id, isCurrentOwner);
+          if (!isCurrentOwner()) return;
+          if (cleared) {
+            creationAttempt.current = null;
+            setHasPendingAttempt(false);
+          }
+        } catch (storageFailure: unknown) {
+          if (!isCurrentOwner()) return;
+          failure = storageFailure;
+        }
+      }
+      navigatingAfterCreation.current = false;
+      const message = failure && typeof failure === "object" && "message" in failure && typeof failure.message === "string"
+        ? failure.message : "Could not create meet. Please try again.";
+      setError(creationAttempt.current?.created ? "Your meet was created. Tap Open created meet to finish opening it." : message);
+    } finally {
+      if (isCurrentOwner() && !navigationStarted) {
+        submitting.current = false;
+        setSaving(false);
+      }
     }
-
-    const { data: createdMeet, error: insertErr } = await supabase.rpc(
-      "create_meet",
-      {
-        p_title: title.trim(),
-        p_description: description.trim() || null,
-        p_cover_image_url: coverImageUrl,
-        p_location_name: locationName.trim(),
-        p_address: address.trim() || null,
-        p_latitude: resolvedCoordinates.latitude,
-        p_longitude: resolvedCoordinates.longitude,
-        p_start_time: parsedStart,
-        p_end_time: parsedEnd,
-        p_is_public: isPublic,
-        p_max_attendees: parsedMax,
-      },
-    );
-    const data = createdMeet as {
-      id: string;
-      latitude: number;
-      longitude: number;
-    } | null;
-
-    if (insertErr || !data) {
-      setError(insertErr?.message ?? "Could not create meet.");
-      setSaving(false);
-      return;
-    }
-
-    await refreshMeets(effectiveUserId);
-    setSaving(false);
-    resetCreateMeetForm();
-
-    router.navigate({
-      pathname: "/map",
-      params: {
-        focusMeetId: data.id,
-        latitude: String(data.latitude),
-        longitude: String(data.longitude),
-      },
-    });
   }
 
   if (!effectiveUserId) {
@@ -521,7 +635,15 @@ export default function CreateScreen() {
             </View>
           </View>
 
-          <Pressable style={styles.createPremiumButton}>
+          <Pressable
+            style={styles.createPremiumButton}
+            onPress={() =>
+              router.push({
+                pathname: "/edit-profile",
+                params: { section: "subscription" },
+              })
+            }
+          >
             <Text style={styles.createPremiumButtonText}>
               Upgrade to Premium
             </Text>
@@ -546,13 +668,17 @@ export default function CreateScreen() {
           <Text style={styles.createSubtitle}>
             Set the spot, time, and details so drivers can find it on the map.
           </Text>
+          {accessScope === "sandbox" ? (
+            <Text style={styles.createSubtitle}>Sandbox Premium: up to 3 upcoming test meets. Public test meets are visible only to sandbox participants and do not send notifications to normal users.</Text>
+          ) : null}
         </View>
 
         <View style={styles.createFormCard}>
           <Text style={styles.createMeetFieldLabel}>Meet title</Text>
           <TextInput
             value={title}
-            onChangeText={setTitle}
+            editable={!editingDisabled}
+            onChangeText={(value) => edit(() => setTitle(value))}
             placeholder="Cars and Coffee Lafayette"
             placeholderTextColor="#8a8a8a"
             style={styles.homeInput}
@@ -561,7 +687,8 @@ export default function CreateScreen() {
           <Text style={styles.createMeetFieldLabel}>Location name</Text>
           <TextInput
             value={locationName}
-            onChangeText={setLocationName}
+            editable={!editingDisabled}
+            onChangeText={(value) => edit(() => setLocationName(value))}
             placeholder="Night Shift Garage"
             placeholderTextColor="#8a8a8a"
             style={styles.homeInput}
@@ -570,10 +697,11 @@ export default function CreateScreen() {
           <Text style={styles.createMeetFieldLabel}>Address</Text>
           <TextInput
             value={address}
-            onChangeText={(value) => {
+            editable={!editingDisabled}
+            onChangeText={(value) => edit(() => {
               setAddress(value);
               setCoordinates(null);
-            }}
+            })}
             placeholder="5620 Johnston St, Lafayette, LA"
             placeholderTextColor="#8a8a8a"
             style={styles.homeInput}
@@ -581,7 +709,7 @@ export default function CreateScreen() {
 
           <Pressable
             onPress={useCurrentLocation}
-            disabled={locating}
+            disabled={locating || editingDisabled}
             style={[styles.createSecondaryAction, locating && { opacity: 0.7 }]}
           >
             {locating ? (
@@ -608,7 +736,7 @@ export default function CreateScreen() {
           <Text style={styles.createMeetFieldLabel}>Cover photo</Text>
           <Pressable
             onPress={pickMeetCoverImage}
-            disabled={coverUploading}
+            disabled={coverUploading || editingDisabled}
             style={[
               styles.createCoverPicker,
               coverImageUrl && styles.createCoverPickerFilled,
@@ -648,8 +776,8 @@ export default function CreateScreen() {
           </Pressable>
           {coverImageUrl ? (
             <Pressable
-              onPress={() => setCoverImageUrl(null)}
-              disabled={coverUploading}
+              onPress={() => edit(() => setCoverImageUrl(null))}
+              disabled={coverUploading || editingDisabled}
               style={styles.createCoverRemoveButton}
             >
               <Text style={styles.createCoverRemoveText}>
@@ -659,7 +787,8 @@ export default function CreateScreen() {
           ) : null}
 
           <Pressable
-            onPress={() => setIsDateTimePickerOpen(true)}
+            onPress={() => edit(() => setIsDateTimePickerOpen(true))}
+            disabled={editingDisabled}
             style={styles.createDateTimeTrigger}
           >
             <View style={styles.createDateTimeTriggerIcon}>
@@ -687,7 +816,8 @@ export default function CreateScreen() {
           <Text style={styles.createMeetFieldLabel}>Description</Text>
           <TextInput
             value={description}
-            onChangeText={setDescription}
+            editable={!editingDisabled}
+            onChangeText={(value) => edit(() => setDescription(value))}
             placeholder="Bring the daily, the project, or whatever is running."
             placeholderTextColor="#8a8a8a"
             multiline
@@ -699,7 +829,8 @@ export default function CreateScreen() {
               <Text style={styles.createMeetFieldLabel}>Max attendees</Text>
               <TextInput
                 value={maxAttendees}
-                onChangeText={setMaxAttendees}
+                editable={!editingDisabled}
+                onChangeText={(value) => edit(() => setMaxAttendees(value))}
                 placeholder="Optional"
                 placeholderTextColor="#8a8a8a"
                 keyboardType="number-pad"
@@ -709,7 +840,8 @@ export default function CreateScreen() {
             <View style={styles.createTwoColumnField}>
               <Text style={styles.createMeetFieldLabel}>Visibility</Text>
               <Pressable
-                onPress={() => setIsPublic((prev) => !prev)}
+                onPress={() => edit(() => setIsPublic((prev) => !prev))}
+                disabled={editingDisabled}
                 style={[
                   styles.createVisibilityToggle,
                   isPublic && styles.createVisibilityToggleActive,
@@ -733,16 +865,24 @@ export default function CreateScreen() {
           </View>
 
           {error ? <Text style={styles.homeErrorText}>{error}</Text> : null}
+          {recovering ? <ActivityIndicator /> : !owner.ready ? (
+            <Pressable onPress={() => setRecoveryEpoch(value => value + 1)}>
+              <Text>Retry recovery</Text>
+            </Pressable>
+          ) : null}
 
           <Pressable
             onPress={createMeet}
             disabled={!canSubmit}
+            accessibilityRole="button"
+            accessibilityLabel={createdMeetReady ? "Open created meet" : hasPendingAttempt ? "Retry creation" : "Create Meet"}
+            accessibilityState={{ disabled: !canSubmit, busy: saving }}
             style={[styles.createSubmitButton, !canSubmit && { opacity: 0.55 }]}
           >
             {saving ? (
               <ActivityIndicator color="#fff" />
             ) : (
-              <Text style={styles.createSubmitButtonText}>Create Meet</Text>
+              <Text style={styles.createSubmitButtonText}>{createdMeetReady ? "Open created meet" : hasPendingAttempt ? "Retry creation" : "Create Meet"}</Text>
             )}
           </Pressable>
         </View>
@@ -750,11 +890,11 @@ export default function CreateScreen() {
       <Modal
         animationType="fade"
         transparent
-        visible={isDateTimePickerOpen}
-        onRequestClose={() => {
+        visible={isDateTimePickerOpen && !editingDisabled}
+        onRequestClose={() => edit(() => {
           setOpenTimePicker(null);
           setIsDateTimePickerOpen(false);
-        }}
+        })}
       >
         <View style={styles.createDateTimeModalBackdrop}>
           <View style={styles.createDateTimeModalCard}>
@@ -796,7 +936,7 @@ export default function CreateScreen() {
                 </Text>
               </Pressable>
               <Pressable
-                onPress={() => setVisibleMonth(monthStartForKey(selectedDate))}
+                onPress={() => edit(() => setVisibleMonth(monthStartForKey(selectedDate)))}
                 style={[
                   styles.createDateQuickButton,
                   activeQuickDate === "more" &&
@@ -824,7 +964,7 @@ export default function CreateScreen() {
 
             <View style={styles.createCalendarHeader}>
               <Pressable
-                onPress={() => setVisibleMonth((month) => addMonths(month, -1))}
+                onPress={() => edit(() => setVisibleMonth((month) => addMonths(month, -1)))}
                 style={styles.createCalendarNavButton}
               >
                 <MaterialCommunityIcons
@@ -835,7 +975,7 @@ export default function CreateScreen() {
               </Pressable>
               <Text style={styles.createCalendarMonthText}>{monthLabel}</Text>
               <Pressable
-                onPress={() => setVisibleMonth((month) => addMonths(month, 1))}
+                onPress={() => edit(() => setVisibleMonth((month) => addMonths(month, 1)))}
                 style={styles.createCalendarNavButton}
               >
                 <MaterialCommunityIcons
@@ -906,11 +1046,11 @@ export default function CreateScreen() {
               <View style={styles.createTimeFieldRow}>
                 <Text style={styles.createTimeFieldLabel}>Start time</Text>
                 <Pressable
-                  onPress={() =>
+                  onPress={() => edit(() =>
                     setOpenTimePicker((current) =>
                       current === "start" ? null : "start",
                     )
-                  }
+                  )}
                   style={styles.createTimeField}
                 >
                   <Text style={styles.createTimeFieldText}>
@@ -930,10 +1070,10 @@ export default function CreateScreen() {
                     return (
                       <Pressable
                         key={time}
-                        onPress={() => {
+                        onPress={() => edit(() => {
                           setStartTime(time);
                           setOpenTimePicker(null);
-                        }}
+                        })}
                         style={[
                           styles.createTimeDropdownOption,
                           selected && styles.createTimeDropdownOptionSelected,
@@ -957,11 +1097,11 @@ export default function CreateScreen() {
               <View style={styles.createTimeFieldRow}>
                 <Text style={styles.createTimeFieldLabel}>End time</Text>
                 <Pressable
-                  onPress={() =>
+                  onPress={() => edit(() =>
                     setOpenTimePicker((current) =>
                       current === "end" ? null : "end",
                     )
-                  }
+                  )}
                   style={styles.createTimeField}
                 >
                   <Text style={styles.createTimeFieldText}>
@@ -981,10 +1121,10 @@ export default function CreateScreen() {
                     return (
                       <Pressable
                         key={time || "no-end"}
-                        onPress={() => {
+                        onPress={() => edit(() => {
                           setEndTime(time);
                           setOpenTimePicker(null);
-                        }}
+                        })}
                         style={[
                           styles.createTimeDropdownOption,
                           selected && styles.createTimeDropdownOptionSelected,
@@ -1008,10 +1148,10 @@ export default function CreateScreen() {
 
             <View style={styles.createDateTimeActionsRow}>
               <Pressable
-                onPress={() => {
+                onPress={() => edit(() => {
                   setOpenTimePicker(null);
                   setIsDateTimePickerOpen(false);
-                }}
+                })}
                 style={styles.createDateTimeDoneButton}
               >
                 <Text style={styles.createDateTimeDoneText}>Done</Text>

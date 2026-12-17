@@ -5,17 +5,28 @@
   },
   "build": {
     "development": {
+      "node": "22.22.3",
       "developmentClient": true,
       "distribution": "internal"
     },
     "preview": {
+      "node": "22.22.3",
       "distribution": "internal"
     },
     "production": {
-      "autoIncrement": true
+      "node": "22.22.3",
+      "environment": "production",
+      "autoIncrement": true,
+      "ios": {
+        "image": "macos-sequoia-15.6-xcode-26.0"
+      }
     }
   },
   "submit": {
-    "production": {}
+    "production": {
+      "ios": {
+        "ascAppId": "6809647129"
+      }
+    }
   }
 }

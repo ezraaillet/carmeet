@@ -37,6 +37,10 @@ This document describes the current product behavior and technical boundaries of
 ### Meets
 
 Meet creation is Premium-only and is performed through the `create_meet` RPC.
+The single-submission/retry-safety changes and read-only duplicate findings are
+documented in [`MEET_CREATION.md`](MEET_CREATION.md). Migration 1800 is applied and
+the client fixes are included in internal TestFlight build 4; see
+[`RELEASE_4.md`](RELEASE_4.md).
 
 - Public meets appear in map discovery.
 - Private meets are visible only to the host, invited users, pending/approved attendees, and users who redeem a valid invite link.
@@ -47,6 +51,30 @@ Meet creation is Premium-only and is performed through the `create_meet` RPC.
 - Invite links use hashed tokens and the `cruizr://map?inviteToken=...` deep-link scheme.
 - Removing an attendee deletes their attendance and revokes their invitation.
 - Meet creation has a server-side daily rate limit.
+
+### My cars
+
+The local follow-up restores car management in **Settings > My cars**, with a
+**Manage cars** link on the profile Cars tab. The first production car is free;
+additional cars require verified Premium, and sandbox additions retain their test
+scope and server limits. See [`MAP_AND_GARAGE.md`](MAP_AND_GARAGE.md) for the local
+status, account-switch fixes and device-validation requirements. These changes
+are not yet included in TestFlight build 4.
+
+### Premium subscriptions
+
+The current Premium catalog is defined in `features/billing/premiumFeatures.ts`:
+
+- Create public and private meets.
+- Meet attendance tools and host controls.
+- Profile social links.
+- Premium profile customization, including accent color and premium styling.
+
+RevenueCat is the billing source of truth. The mobile app reads offering `default` with monthly, yearly, and lifetime packages and localized store prices. Both `revenuecat-webhook` and the authenticated `reconcile-billing` function query environment-filtered RevenueCat v2 subscriptions and purchases. Only verified `premium` access is persisted to Supabase. Webhook payloads and SDK `CustomerInfo` never directly grant database access.
+
+Purchase and restore completion waits for reconciliation, then refreshes shared database-backed membership state. The app also reconciles on login, foregrounding, and every two minutes while active. Finite access deadlines are checked by client UI and SQL authorization even without an expiration webhook. Lifetime access has no deadline; grace access without an authoritative future boundary uses a renewable five-minute verification lease.
+
+The production backend supports App Review and TestFlight sandbox transactions in the same submitted binary, without client environment flags. API-verified Apple sandbox purchases receive renewable test leases capped at 15 minutes, stored separately from production memberships. Sandbox hosting, extra cars and styling use immutable test resources with SQL visibility/management boundaries; sandbox meets do not send notifications. Real production purchases take precedence. A separate staging project is optional for destructive testing, not required for purchase review. See [`BILLING.md`](BILLING.md).
 
 ### Notifications
 
@@ -111,6 +139,7 @@ Expo Router uses file-based routes under `app/`.
 - Realtime: location, meet, attendance, friend-request, and notification-event updates where subscribed.
 - Edge Functions: `send-push-notifications` drains `notification_events` and sends Expo notifications.
 - Cron: invokes the push Edge Function every minute using Vault-managed project/service credentials.
+- Billing webhook: `revenuecat-webhook` consumes authorized RevenueCat events and updates server-side membership state.
 
 ### Security rules
 

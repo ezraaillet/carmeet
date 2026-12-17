@@ -3,6 +3,8 @@
 Cruizr is a location-based social app for finding friends, sharing live locations, and creating public or private car meets.
 
 See [`docs/APP_GUIDE.md`](docs/APP_GUIDE.md) for frontend, backend, database, security, notification, and testing context.
+See [`docs/RELEASE_4.md`](docs/RELEASE_4.md) for the latest verified backend rollout,
+encrypted backup and iPhone-only internal TestFlight build 1.0.0 (4).
 
 This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
 
@@ -25,15 +27,21 @@ Create a local `.env` with:
 ```text
 EXPO_PUBLIC_SUPABASE_URL=your-supabase-url
 EXPO_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
+EXPO_PUBLIC_REVENUECAT_IOS_API_KEY=your-revenuecat-ios-public-key
+EXPO_PUBLIC_REVENUECAT_ANDROID_API_KEY=your-revenuecat-android-public-key
 ```
 
 Never put a Supabase service-role key in the app or client environment.
+
+RevenueCat uses entitlement `premium`, offering `default`, and products `monthly`, `yearly`, and `lifetime`. Purchases and restores are verified server-side before access is confirmed. The same production binary supports Apple App Review and TestFlight through short-lived, isolated sandbox access, never production Premium grants. No client environment flag is needed. See [`docs/BILLING.md`](docs/BILLING.md) for setup and deployment, and [`docs/DEPENDENCY_AUDIT.md`](docs/DEPENDENCY_AUDIT.md) for remaining dependency risks. Use Node 22.18+; EAS profiles pin Node 22.22.3 locally.
 
 ## Validation
 
 ```bash
 npx tsc --noEmit
+npm run typecheck:billing
 npm run lint
+npm test
 git diff --check
 ```
 

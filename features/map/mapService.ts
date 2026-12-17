@@ -29,7 +29,11 @@ export async function deleteMyLocation(userId: string) {
   return supabase.from("locations").delete().eq("user_id", userId);
 }
 
-export async function fetchUserMarkerCardData(userId: string, myUserId: string | null) {
+export async function fetchUserMarkerCardData(
+  userId: string,
+  myUserId: string | null,
+  options: { includeCars?: boolean } = {},
+) {
   return Promise.all([
     supabase
       .from("profiles")
@@ -38,12 +42,9 @@ export async function fetchUserMarkerCardData(userId: string, myUserId: string |
       )
       .eq("id", userId)
       .maybeSingle<Profile>(),
-    supabase
-      .from("cars")
-      .select("id, user_id, make, model, year, trim, color, description, photo_url, is_primary")
-      .eq("user_id", userId)
-      .order("is_primary", { ascending: false })
-      .order("year", { ascending: false }),
+    options.includeCars === false
+      ? Promise.resolve({ data: [], error: null })
+      : fetchUserCars(userId),
     supabase
       .from("friendships")
       .select("id")
@@ -65,6 +66,15 @@ export async function fetchUserMarkerCardData(userId: string, myUserId: string |
       .eq("status", "pending")
       .maybeSingle(),
   ]);
+}
+
+export async function fetchUserCars(userId: string) {
+  return supabase
+    .from("cars")
+    .select("id, user_id, make, model, year, trim, color, description, photo_url, is_primary")
+    .eq("user_id", userId)
+    .order("is_primary", { ascending: false })
+    .order("year", { ascending: false });
 }
 
 export async function insertFriendRequest(myUserId: string, selectedUserId: string) {

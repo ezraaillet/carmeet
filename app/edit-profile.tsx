@@ -5,6 +5,7 @@ import {
   Alert,
   Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -17,6 +18,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { ComponentProps } from "react";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import { useFocusEffect } from "@react-navigation/native";
 import { colors } from "@/styles/themes";
 import { ensureMinimalProfileExists } from "@/utils/profileReadiness";
 import {
@@ -25,10 +27,22 @@ import {
   type LocationTrackingMode,
 } from "@/features/location/locationTracking";
 import { removePushTokenForUser } from "@/features/notifications/pushNotifications";
-import { router } from "expo-router";
+import {
+  getPremiumOffering,
+  hasPremiumEntitlement,
+  purchasePremiumPackage,
+  reconcilePremium,
+  restorePremiumPurchases,
+} from "@/features/billing/billingService";
+import { PREMIUM_FEATURES, PREMIUM_PRODUCTS, premiumProductId } from "@/features/billing/premiumFeatures";
+import { completeBillingAction, refreshBillingAccount } from "@/features/billing/purchaseFlow";
+import type { PurchasesPackage } from "react-native-purchases";
+import { router, useLocalSearchParams } from "expo-router";
 import s from "@/styles/profilestyles";
 import { supabase } from "../database/supabase";
 import { useMapData } from "@/components/MapDataProvider";
+import { useUserAccount } from "@/components/UserAccountProvider";
+import CarManager from "@/components/CarManager";
 
 type ProfileRow = {
   id: string;
@@ -47,13 +61,6 @@ type ProfileRow = {
   onboarded?: boolean | null;
 };
 
-type MembershipRow = {
-  id: string;
-  user_id: string;
-  plan: "free" | "premium";
-  status: "active" | "inactive" | "cancelled" | "past_due" | "trialing";
-};
-
 type ProfileCustomizationRow = {
   user_id: string;
   accent_color: string | null;
@@ -64,6 +71,7 @@ type SettingsSection =
   | "profile"
   | "privacy"
   | "subscription"
+  | "cars"
   | "account";
 
 const DEFAULT_ACCENT_COLOR = "#ef4444";
@@ -77,16 +85,26 @@ const ACCENT_COLOR_PRESETS = [
   "#3b82f6",
   "#a855f7",
 ];
+const PREMIUM_FEATURE_ICONS: ComponentProps<typeof MaterialCommunityIcons>["name"][] = [
+  "map-marker-plus-outline",
+  "account-multiple-check-outline",
+  "link-variant",
+  "palette-outline",
+];
 
 export default function EditProfileScreen() {
+  const params = useLocalSearchParams<{ section?: string }>();
   const {
     myUserId,
     profilesById,
     refresh,
     loading: mapDataLoading,
   } = useMapData();
+  const { account, isPremium: accountIsPremium, accessScope, refreshAccount } = useUserAccount();
 
-  const [activeSection, setActiveSection] = useState<SettingsSection>("main");
+  const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
+    params.section === "subscription" || params.section === "cars" ? params.section : "main",
+  );
   const [profile, setProfile] = useState<ProfileRow | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [username, setUsername] = useState("");
@@ -96,6 +114,8 @@ export default function EditProfileScreen() {
   const [locationVis, setLocationVis] = useState("everyone");
   const [locationTrackingMode, setLocationTrackingModeState] =
     useState<LocationTrackingMode>("while_using");
+  const [locationTrackingError, setLocationTrackingError] = useState<string | null>(null);
+  const [locationTrackingRequesting, setLocationTrackingRequesting] = useState(false);
   const [bio, setBio] = useState("");
   const [instagramHandle, setInstagramHandle] = useState("");
   const [tiktokHandle, setTiktokHandle] = useState("");
@@ -103,7 +123,6 @@ export default function EditProfileScreen() {
   const [snapchatHandle, setSnapchatHandle] = useState("");
   const [city, setCity] = useState<string | null>(null);
   const [state, setState] = useState<string | null>(null);
-  const [membership, setMembership] = useState<MembershipRow | null>(null);
   const [accentColor, setAccentColor] = useState(DEFAULT_ACCENT_COLOR);
   const [customizationLoading, setCustomizationLoading] = useState(false);
   const [customizationSavingColor, setCustomizationSavingColor] = useState<
@@ -113,7 +132,48 @@ export default function EditProfileScreen() {
   const [saving, setSaving] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [accountActionLoading, setAccountActionLoading] = useState(false);
+  const [premiumPackages, setPremiumPackages] = useState<PurchasesPackage[]>([]);
+  const [offeringLoading, setOfferingLoading] = useState(false);
+  const [offeringError, setOfferingError] = useState<string | null>(null);
+  const [offeringReload, setOfferingReload] = useState(0);
+  const [billingLoading, setBillingLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useFocusEffect(
+    useCallback(() => {
+      return () => {
+        setActiveSection("main");
+        setLocationTrackingError(null);
+      };
+    }, []),
+  );
+
+  useEffect(() => {
+    if (params.section === "subscription" || params.section === "cars") setActiveSection(params.section);
+  }, [params.section]);
+
+  useEffect(() => {
+    if (activeSection !== "subscription" || !myUserId) return;
+    let cancelled = false;
+    setOfferingLoading(true);
+    setOfferingError(null);
+    setPremiumPackages([]);
+    void getPremiumOffering(myUserId)
+      .then((offering) => {
+        if (cancelled) return;
+        const order = Object.keys(PREMIUM_PRODUCTS);
+        const packages = (offering?.availablePackages ?? [])
+          .filter((item) => premiumProductId(item.product.identifier))
+          .sort((a, b) => order.indexOf(a.product.identifier) - order.indexOf(b.product.identifier));
+        setPremiumPackages(packages);
+        if (!packages.length) setOfferingError("Subscription options are unavailable. Please try again shortly.");
+      })
+      .catch(() => {
+        if (!cancelled) setOfferingError("Could not load subscription options. Please try again.");
+      })
+      .finally(() => { if (!cancelled) setOfferingLoading(false); });
+    return () => { cancelled = true; };
+  }, [activeSection, myUserId, offeringReload]);
 
   const initials = useMemo(() => {
     const src = displayName || username || email || "";
@@ -125,42 +185,45 @@ export default function EditProfileScreen() {
       .toUpperCase();
   }, [displayName, username, email]);
 
+  const membership = account?.userId === myUserId ? account?.membership : null;
   const membershipPlan = membership?.plan ?? "free";
   const membershipStatus = membership?.status ?? "inactive";
-  const isPremium =
-    membershipPlan === "premium" && membershipStatus === "active";
+  const isPremium = account?.userId === myUserId && accountIsPremium;
   const appliedAccentColor = isPremium ? accentColor : DEFAULT_ACCENT_COLOR;
   const hasLocation = Boolean(city || state);
   const locationText = [city, state].filter(Boolean).join(", ");
-  const loading = !profile && (loadingLocal || mapDataLoading);
+  const loading = profile?.id !== myUserId && (loadingLocal || mapDataLoading);
+  const cachedSelfProfile = myUserId ? profilesById?.[myUserId] as ProfileRow | undefined : undefined;
 
-  const hydrateProfile = useCallback((row: ProfileRow) => {
+  const hydrateProfile = useCallback((row: ProfileRow | null) => {
     setProfile(row);
-    setUsername(row.username ?? "");
-    setDisplayName(row.display_name ?? "");
-    setPhotoUrl(row.photo_url ?? null);
-    setBannerUrl(row.banner_url ?? null);
-    setLocationVis(row.location_visibility ?? "everyone");
-    setBio(row.bio ?? "");
-    setInstagramHandle(row.instagram_handle ?? "");
-    setTiktokHandle(row.tiktok_handle ?? "");
-    setTwitterHandle(row.twitter_handle ?? "");
-    setSnapchatHandle(row.snapchat_handle ?? "");
-    setCity(row.city ?? null);
-    setState(row.state ?? null);
+    setUsername(row?.username ?? "");
+    setDisplayName(row?.display_name ?? "");
+    setPhotoUrl(row?.photo_url ?? null);
+    setBannerUrl(row?.banner_url ?? null);
+    setLocationVis(row?.location_visibility ?? "everyone");
+    setBio(row?.bio ?? "");
+    setInstagramHandle(row?.instagram_handle ?? "");
+    setTiktokHandle(row?.tiktok_handle ?? "");
+    setTwitterHandle(row?.twitter_handle ?? "");
+    setSnapchatHandle(row?.snapchat_handle ?? "");
+    setCity(row?.city ?? null);
+    setState(row?.state ?? null);
   }, []);
 
   useEffect(() => {
     let mounted = true;
+    let authChanged = false;
 
     (async () => {
       const { data } = await supabase.auth.getUser();
-      if (!mounted) return;
+      if (!mounted || authChanged) return;
       setEmail(data.user?.email ?? null);
     })();
 
     const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
       if (!mounted) return;
+      authChanged = true;
       setEmail(session?.user?.email ?? null);
     });
 
@@ -177,6 +240,8 @@ export default function EditProfileScreen() {
   useEffect(() => {
     let cancelled = false;
 
+    hydrateProfile(null);
+
     (async () => {
       setError(null);
 
@@ -186,8 +251,8 @@ export default function EditProfileScreen() {
         return;
       }
 
-      const cached = profilesById?.[myUserId] as ProfileRow | undefined;
-      if (cached) {
+      const cached = cachedSelfProfile;
+      if (cached?.id === myUserId) {
         if (!cancelled) {
           hydrateProfile(cached);
           setLoadingLocal(false);
@@ -198,9 +263,8 @@ export default function EditProfileScreen() {
       try {
         setLoadingLocal(true);
         const row = (await ensureMinimalProfileExists(myUserId)) as ProfileRow;
-        if (cancelled) return;
+        if (cancelled || row.id !== myUserId) return;
         hydrateProfile(row);
-        await refresh(myUserId);
       } catch (e: any) {
         if (!cancelled) setError(e?.message ?? "Failed to load profile.");
       } finally {
@@ -211,53 +275,29 @@ export default function EditProfileScreen() {
     return () => {
       cancelled = true;
     };
-  }, [hydrateProfile, myUserId, profilesById, refresh]);
-
-  const loadMembership = useCallback(async () => {
-    if (!myUserId) {
-      setMembership(null);
-      return;
-    }
-
-    try {
-      const { data, error: loadErr } = await supabase
-        .from("user_memberships")
-        .select("id, user_id, plan, status")
-        .eq("user_id", myUserId)
-        .maybeSingle<MembershipRow>();
-
-      if (loadErr) throw loadErr;
-      setMembership(data ?? null);
-    } catch {
-      setMembership(null);
-    }
-  }, [myUserId]);
-
-  const loadCustomization = useCallback(async () => {
-    if (!myUserId) {
-      setAccentColor(DEFAULT_ACCENT_COLOR);
-      return;
-    }
-
-    setCustomizationLoading(true);
-    const { data, error: loadErr } = await supabase
-      .from("profile_customizations")
-      .select("user_id, accent_color")
-      .eq("user_id", myUserId)
-      .maybeSingle<ProfileCustomizationRow>();
-
-    if (!loadErr) {
-      setAccentColor(data?.accent_color || DEFAULT_ACCENT_COLOR);
-    }
-
-    setCustomizationLoading(false);
-  }, [myUserId]);
+  }, [hydrateProfile, myUserId, cachedSelfProfile]);
 
   useEffect(() => {
-    if (!myUserId) return;
-    void loadMembership();
-    void loadCustomization();
-  }, [myUserId, loadMembership, loadCustomization]);
+    let cancelled = false;
+    setAccentColor(DEFAULT_ACCENT_COLOR);
+    setCustomizationLoading(Boolean(myUserId));
+    setCustomizationSavingColor(null);
+    if (myUserId) void (async () => {
+      try {
+        const { data, error: loadErr } = await supabase
+          .from("profile_customizations")
+          .select("user_id, accent_color")
+          .eq("user_id", myUserId)
+          .maybeSingle<ProfileCustomizationRow>();
+        if (!cancelled && !loadErr && data?.user_id === myUserId) {
+          setAccentColor(data.accent_color || DEFAULT_ACCENT_COLOR);
+        }
+      } finally {
+        if (!cancelled) setCustomizationLoading(false);
+      }
+    })().catch(() => {});
+    return () => { cancelled = true; };
+  }, [myUserId]);
 
   async function uploadImageToStorage(
     asset: ImagePicker.ImagePickerAsset,
@@ -360,7 +400,33 @@ export default function EditProfileScreen() {
   function cancelSectionEditing() {
     if (profile) hydrateProfile(profile);
     void getLocationTrackingMode().then(setLocationTrackingModeState);
+    setLocationTrackingError(null);
     setActiveSection("main");
+  }
+
+  async function chooseLocationTrackingMode(mode: LocationTrackingMode) {
+    setLocationTrackingModeState(mode);
+    setLocationTrackingError(null);
+    if (mode !== "always") return;
+
+    setLocationTrackingRequesting(true);
+    const result = await setLocationTrackingMode("always");
+    setLocationTrackingRequesting(false);
+    setLocationTrackingModeState(result.mode);
+    if (result.denied) {
+      setLocationTrackingError(
+        "iPhone did not grant Always access. Tap Open iPhone Settings, choose Location, set Cruizr to Always, then return here and save again.",
+      );
+    }
+  }
+
+  function openLocationSettings() {
+    void Linking.openSettings().catch(() => {
+      Alert.alert(
+        "Open iPhone Settings",
+        "Open Settings > Privacy & Security > Location Services > Cruizr and choose Always.",
+      );
+    });
   }
 
   async function saveProfile(returnToMain = false) {
@@ -375,12 +441,13 @@ export default function EditProfileScreen() {
       );
       setLocationTrackingModeState(trackingResult.mode);
       if (trackingResult.denied) {
-        setError(
-          "Always tracking was not enabled. Allow background location in iPhone Settings, or keep While using.",
+        setLocationTrackingError(
+          "iPhone did not grant Always access. Open iPhone Settings, choose Location, set Cruizr to Always, then return here and save again.",
         );
         setSaving(false);
         return;
       }
+      setLocationTrackingError(null);
     }
 
     const payload = {
@@ -423,6 +490,18 @@ export default function EditProfileScreen() {
   async function saveAccentColor(nextColor: string) {
     if (!myUserId || !isPremium) return;
     setCustomizationSavingColor(nextColor);
+
+    // Test styling is never promoted into production. A real purchase may
+    // replace the owner's test-only singleton with a new production row.
+    if (accessScope === "production") {
+      const { error: deleteError } = await supabase.from("profile_customizations")
+        .delete().eq("user_id", myUserId).eq("is_sandbox", true);
+      if (deleteError) {
+        Alert.alert("Could not save color", "Please try again.");
+        setCustomizationSavingColor(null);
+        return;
+      }
+    }
 
     const { error: upsertErr } = await supabase
       .from("profile_customizations")
@@ -474,6 +553,50 @@ export default function EditProfileScreen() {
     });
   }
 
+  async function runBillingAction(kind: "purchase" | "restore", premiumPackage?: PurchasesPackage) {
+    if (!myUserId || billingLoading || (kind === "purchase" && (isPremium || !premiumPackage))) return;
+    const userId = myUserId;
+    setBillingLoading(true);
+    try {
+      let databaseHasPremium = false;
+      const { snapshot, hadStoreEntitlement } = await completeBillingAction({
+        store: () => kind === "purchase"
+          ? purchasePremiumPackage(userId, premiumPackage!) : restorePremiumPurchases(userId),
+        sdkHasPremium: hasPremiumEntitlement,
+        reconcile: () => reconcilePremium(userId),
+        refresh: async () => {
+          const refreshed = await refreshBillingAccount({
+            userId,
+            refresh: () => refreshAccount(userId, email),
+            authenticatedUserId: async () => {
+              const { data, error } = await supabase.auth.getSession();
+              return error ? null : data.session?.user.id ?? null;
+            },
+          });
+          databaseHasPremium = refreshed.isPremium === true;
+        },
+      });
+      const { data: current } = await supabase.auth.getSession();
+      if (current.session?.user.id !== userId) return;
+      if (snapshot.isPremium && databaseHasPremium) {
+        Alert.alert(kind === "restore" ? "Purchases restored" : "Premium active",
+          snapshot.accessScope === "sandbox"
+            ? "Your Apple sandbox purchase is verified. Premium test features are available; test content stays separate from normal users."
+            : "Your Premium access has been verified.");
+      } else if (hadStoreEntitlement || kind === "purchase") {
+        Alert.alert("Confirmation pending", "Premium has not been confirmed by the server yet. Try Restore purchases shortly.");
+      } else {
+        Alert.alert("No eligible purchases", "No active Premium purchase was verified for this account and store environment.");
+      }
+    } catch (billingError: unknown) {
+      const cancelled = typeof billingError === "object" && billingError !== null &&
+        "userCancelled" in billingError && billingError.userCancelled === true;
+      if (!cancelled) Alert.alert("Billing could not be confirmed", "Your purchase or restoration has not been verified. Check your connection and try Restore purchases again. Do not purchase again if the store already charged you.");
+    } finally {
+      setBillingLoading(false);
+    }
+  }
+
   function confirmDeleteAccount() {
     Alert.alert(
       "Delete account permanently?",
@@ -508,7 +631,7 @@ export default function EditProfileScreen() {
   ]
     .filter(Boolean)
     .join(" ");
-  const premiumText = isPremium ? "Premium active" : "Premium upgrade required";
+  const premiumText = isPremium ? accessScope === "sandbox" ? "Sandbox Premium active" : "Premium active" : "Premium upgrade required";
   const sectionTitle =
     activeSection === "main"
       ? "Edit Profile"
@@ -518,14 +641,16 @@ export default function EditProfileScreen() {
           ? "Privacy & Location"
           : activeSection === "subscription"
             ? "Subscription"
-            : "Account";
+            : activeSection === "cars"
+              ? "My cars"
+              : "Account";
 
   function renderSectionHeader(subtitle: string) {
     return (
       <View style={s.editScreenHeader}>
         <Pressable
           onPress={goBackFromSettings}
-          style={s.backButton}
+          style={[s.backButton, activeSection === "cars" && { width: 48, height: 48, borderRadius: 24 }]}
           accessibilityRole="button"
           accessibilityLabel={
             activeSection === "main" ? "Back to profile" : "Back to settings"
@@ -622,6 +747,12 @@ export default function EditProfileScreen() {
             "account-circle",
             "Profile",
             profilePreview,
+          )}
+          {renderSectionRow(
+            "cars",
+            "car-outline",
+            "My cars",
+            "Add cars, update your build, and choose your primary car.",
           )}
           {renderSectionRow(
             "privacy",
@@ -868,7 +999,8 @@ export default function EditProfileScreen() {
                 return (
                   <Pressable
                     key={mode}
-                    onPress={() => setLocationTrackingModeState(mode)}
+                    onPress={() => void chooseLocationTrackingMode(mode)}
+                    disabled={locationTrackingRequesting}
                     style={[
                       s.locationOption,
                       selected && s.locationOptionSelected,
@@ -891,6 +1023,24 @@ export default function EditProfileScreen() {
               is closed. iOS may show a location indicator and you can change
               this anytime in iPhone Settings.
             </Text>
+            {locationTrackingError ? (
+              <View style={s.locationPermissionCallout}>
+                <MaterialCommunityIcons name="map-marker-alert-outline" size={20} color={colors.primary} />
+                <View style={s.locationPermissionCopy}>
+                  <Text style={s.locationPermissionText}>{locationTrackingError}</Text>
+                  {Platform.OS === "ios" ? (
+                    <Pressable
+                      onPress={openLocationSettings}
+                      style={s.locationPermissionButton}
+                      accessibilityRole="button"
+                      accessibilityLabel="Open iPhone Settings for location"
+                    >
+                      <Text style={s.locationPermissionButtonText}>Open iPhone Settings</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ) : null}
           </View>
           <Text style={s.placeholderText}>
             {hasLocation
@@ -910,21 +1060,127 @@ export default function EditProfileScreen() {
   function renderSubscriptionSection() {
     return (
       <>
-        {renderSectionHeader("View premium status and gated features.")}
-        <View style={s.settingsSectionCard}>
-          <View style={s.infoRow}>
-            <Text style={s.label}>Current plan</Text>
-            <Text style={s.placeholderText}>
-              {membershipPlan === "premium" ? "Premium" : "Free"} -{" "}
-              {membershipStatus}
+        {renderSectionHeader("Make more of every drive with Cruizr Premium.")}
+        <View style={s.subscriptionHero}>
+          <View style={s.subscriptionHeroIcon}>
+            <MaterialCommunityIcons name="lightning-bolt" size={28} color="#fff" />
+          </View>
+          <View style={s.subscriptionHeroCopy}>
+            <Text style={s.subscriptionEyebrow}>CRUIZR PREMIUM</Text>
+            <Text style={s.subscriptionHeroTitle}>
+              More meets. More style. More ways to show up.
+            </Text>
+            <Text style={s.subscriptionHeroSubtitle}>
+              Unlock the tools that make your car community feel like yours.
             </Text>
           </View>
-          <View style={s.infoRow}>
-            <Text style={s.label}>Premium profile features</Text>
-            <Text style={s.placeholderText}>
-              Premium unlocks social handles and custom profile outline colors
-              in Profile settings.
-            </Text>
+        </View>
+        <View style={s.settingsSectionCard}>
+          <View style={s.subscriptionStatusCard}>
+            <View style={s.subscriptionStatusIcon}>
+              <MaterialCommunityIcons
+                name={isPremium ? "check-bold" : "crown-outline"}
+                size={20}
+                color={isPremium ? "#22c55e" : colors.primary}
+              />
+            </View>
+            <View style={s.subscriptionStatusCopy}>
+              <Text style={s.subscriptionStatusLabel}>YOUR MEMBERSHIP</Text>
+              <Text style={isPremium ? s.subscriptionStatus : s.subscriptionFreeStatus}>
+                {isPremium ? accessScope === "sandbox" ? "Sandbox Premium active" : "Premium active" : "Free plan"}
+              </Text>
+              <Text style={s.placeholderText}>
+                {isPremium && accessScope === "sandbox" ? "Verified test access" : membershipPlan === "premium" && !isPremium ? "Confirmation required or expired" : membershipStatus}
+              </Text>
+            </View>
+          </View>
+          {isPremium && accessScope === "sandbox" ? (
+            <View style={s.infoRow}>
+              <Text style={s.placeholderText}>Apple sandbox purchase verified. Access renews while the purchase remains valid. Test meets, garage additions and styling stay separate from production content. Test meets do not send notifications.</Text>
+            </View>
+          ) : null}
+          <View style={s.subscriptionBenefitsHeader}>
+            <Text style={s.subscriptionBenefitsTitle}>Premium unlocks</Text>
+            <Text style={s.subscriptionBenefitsSubtitle}>Everything you need to build your scene.</Text>
+          </View>
+          <View style={s.subscriptionFeatureGrid}>
+            {PREMIUM_FEATURES.map((feature, index) => (
+              <View key={feature.key} style={s.subscriptionFeatureCard}>
+                <View style={s.subscriptionFeatureIcon}>
+                  <MaterialCommunityIcons name={PREMIUM_FEATURE_ICONS[index]} size={18} color={colors.primary} />
+                </View>
+                <Text style={s.subscriptionFeatureTitle}>{feature.title}</Text>
+                <Text style={s.subscriptionFeatureDescription}>{feature.description}</Text>
+              </View>
+            ))}
+          </View>
+          {!isPremium ? (
+            <View style={s.subscriptionActions}>
+              {offeringLoading ? <ActivityIndicator color={colors.silver} /> : null}
+              {offeringError ? (
+                <View style={s.subscriptionActions}>
+                  <Text style={s.placeholderText}>{offeringError}</Text>
+                  <Pressable style={[s.secondaryBtn, s.subscriptionButton, s.subscriptionSecondaryButton]} disabled={billingLoading || offeringLoading}
+                    onPress={() => setOfferingReload((value) => value + 1)}>
+                    <Text style={[s.secondaryBtnText, s.subscriptionButtonText]}>Retry subscription options</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+              {premiumPackages.map((premiumPackage) => {
+                const productId = premiumProductId(premiumPackage.product.identifier)!;
+                const product = PREMIUM_PRODUCTS[productId];
+                return [
+                    productId === "yearly" ? (
+                      <View key={`${premiumPackage.identifier}-best-value`} style={s.subscriptionBestValueRow}>
+                        <MaterialCommunityIcons name="star-four-points" size={14} color={colors.primary} />
+                        <Text style={s.subscriptionBestValueText}>BEST VALUE FOR DRIVERS</Text>
+                      </View>
+                    ) : null,
+                    <Pressable
+                      key={premiumPackage.identifier}
+                      onPress={() => void runBillingAction("purchase", premiumPackage)}
+                      disabled={billingLoading}
+                      style={[s.primaryBtn, s.subscriptionButton, s.subscriptionPurchaseButton, billingLoading && { opacity: 0.7 }]}
+                    >
+                      {billingLoading ? (
+                        <ActivityIndicator color={colors.offwhite} />
+                      ) : (
+                        <Text style={[s.primaryBtnText, s.subscriptionButtonText]}>
+                          {product.title} - {premiumPackage.product.priceString}{"\n"}{product.detail}
+                        </Text>
+                      )}
+                    </Pressable>,
+                ];
+              })}
+            </View>
+          ) : null}
+          {/* Keep the lower-cost account controls visually secondary to the offer. */}
+          <View style={[s.subscriptionActions, s.subscriptionManagement]}>
+            <Pressable
+              onPress={() => void runBillingAction("restore")}
+              disabled={billingLoading}
+              style={[s.secondaryBtn, s.subscriptionButton, s.subscriptionSecondaryButton]}
+            >
+              <Text style={[s.secondaryBtnText, s.subscriptionButtonText]}>Restore purchases</Text>
+            </Pressable>
+            {Platform.OS === "ios" ? (
+              <Pressable style={[s.secondaryBtn, s.subscriptionButton, s.subscriptionSecondaryButton]} onPress={() => {
+                void Linking.openURL("https://apps.apple.com/account/subscriptions").catch(() =>
+                  Alert.alert("Could not open subscriptions", "Manage your subscriptions in iPhone Settings."));
+              }}>
+                <Text style={[s.secondaryBtnText, s.subscriptionButtonText]}>Manage Apple subscriptions</Text>
+              </Pressable>
+            ) : null}
+            <Text style={s.subscriptionFinePrint}>Subscriptions renew automatically unless cancelled in your store settings. Lifetime is a one-time purchase and does not cancel an existing subscription.</Text>
+            <View style={s.subscriptionLegalRow}>
+              <Pressable style={s.subscriptionLegalPressable} onPress={() => router.push({ pathname: "/legal", params: { document: "terms", returnTo: "/edit-profile" } })}>
+                <Text style={s.subscriptionLegalText}>Terms of service</Text>
+              </Pressable>
+              <Text style={s.subscriptionLegalDot}>•</Text>
+              <Pressable style={s.subscriptionLegalPressable} onPress={() => router.push({ pathname: "/legal", params: { document: "privacy", returnTo: "/edit-profile" } })}>
+                <Text style={s.subscriptionLegalText}>Privacy policy</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       </>
@@ -932,61 +1188,93 @@ export default function EditProfileScreen() {
   }
 
   function renderAccountSection() {
+    const renderAccountAction = (
+      icon: ComponentProps<typeof MaterialCommunityIcons>["name"],
+      title: string,
+      subtitle: string,
+      onPress: () => void,
+      danger = false,
+    ) => (
+      <Pressable
+        onPress={onPress}
+        disabled={accountActionLoading}
+        style={({ pressed }) => [
+          s.accountActionRow,
+          danger && s.accountActionRowDanger,
+          pressed && s.accountActionRowPressed,
+          accountActionLoading && { opacity: 0.6 },
+        ]}
+      >
+        <View style={[s.accountActionIcon, danger && s.accountActionIconDanger]}>
+          <MaterialCommunityIcons name={icon} size={20} color={danger ? colors.primary : colors.offwhite} />
+        </View>
+        <View style={s.accountActionCopy}>
+          <Text style={[s.accountActionTitle, danger && s.accountActionTitleDanger]}>{title}</Text>
+          <Text style={s.accountActionSubtitle}>{subtitle}</Text>
+        </View>
+        <MaterialCommunityIcons name="chevron-right" size={22} color={colors.silver} />
+      </Pressable>
+    );
+
     return (
       <>
-        {renderSectionHeader("Manage your signed-in account.")}
-        <View style={s.settingsSectionCard}>
-          <View style={s.infoRow}>
-            <Text style={s.label}>Email</Text>
-            <Text style={s.placeholderText}>
-              {email ?? "No email available"}
-            </Text>
+        {renderSectionHeader("Manage your signed-in account and data.")}
+        <View style={s.accountIdentityCard}>
+          <View style={s.accountIdentityIcon}>
+            <MaterialCommunityIcons name="account-circle-outline" size={28} color={colors.primary} />
           </View>
-          <Pressable
-            onPress={() => router.push({ pathname: "/legal", params: { document: "privacy", returnTo: "/edit-profile" } })}
-            style={s.secondaryBtn}
-          >
-            <Text style={s.secondaryBtnText}>Privacy policy</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => router.push({ pathname: "/legal", params: { document: "terms", returnTo: "/edit-profile" } })}
-            style={s.secondaryBtn}
-          >
-            <Text style={s.secondaryBtnText}>Terms of service</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => void exportAccountData()}
-            disabled={accountActionLoading}
-            style={s.secondaryBtn}
-          >
-            <Text style={s.secondaryBtnText}>Export my data</Text>
-          </Pressable>
+          <View style={s.accountIdentityCopy}>
+            <Text style={s.accountIdentityTitle}>Signed in as</Text>
+            <Text style={s.accountIdentityEmail}>{email ?? "No email available"}</Text>
+          </View>
+        </View>
+        <View style={s.accountActionsCard}>
+          {renderAccountAction(
+            "shield-lock-outline",
+            "Privacy policy",
+            "How Cruizr handles your information.",
+            () => router.push({ pathname: "/legal", params: { document: "privacy", returnTo: "/edit-profile" } }),
+          )}
+          {renderAccountAction(
+            "file-document-outline",
+            "Terms of service",
+            "The rules for using Cruizr.",
+            () => router.push({ pathname: "/legal", params: { document: "terms", returnTo: "/edit-profile" } }),
+          )}
+          {renderAccountAction(
+            "download-outline",
+            "Export my data",
+            "Share a copy of the data tied to your account.",
+            () => void exportAccountData(),
+          )}
         </View>
         <View style={s.signOutWrap}>
-          <Pressable
-            onPress={confirmDeleteAccount}
-            disabled={accountActionLoading || signingOut}
-            style={[s.signOutButton, { backgroundColor: "#7f1d1d" }, accountActionLoading && { opacity: 0.7 }]}
-          >
-            <Text style={s.signOutButtonText}>Delete account</Text>
-          </Pressable>
-          <Pressable
-            onPress={handleSignOut}
-            disabled={signingOut}
-            style={[s.signOutButton, signingOut && { opacity: 0.7 }]}
-          >
-            {signingOut ? (
-              <ActivityIndicator />
-            ) : (
-              <Text style={s.signOutButtonText}>Sign out</Text>
-            )}
-          </Pressable>
+          {renderAccountAction(
+            "delete-outline",
+            "Delete account",
+            "Permanently remove your account and its data.",
+            confirmDeleteAccount,
+            true,
+          )}
+          {renderAccountAction(
+            "logout",
+            signingOut ? "Signing out" : "Sign out",
+            "End this session on this device.",
+            () => void handleSignOut(),
+          )}
         </View>
       </>
     );
   }
 
   function renderActiveSection() {
+    if (activeSection === "cars") return (
+      <>
+        {renderSectionHeader("Manage the cars in your garage.")}
+        <CarManager key={myUserId ?? "signed-out"} userId={myUserId} isPremium={isPremium}
+          accessScope={isPremium ? accessScope : "none"} onUpgrade={() => setActiveSection("subscription")} />
+      </>
+    );
     if (activeSection === "profile") return renderProfileSection();
     if (activeSection === "privacy") return renderPrivacySection();
     if (activeSection === "subscription") return renderSubscriptionSection();
@@ -1003,7 +1291,7 @@ export default function EditProfileScreen() {
     );
   }
 
-  if (!profile) {
+  if (!profile || profile.id !== myUserId) {
     return (
       <View style={s.center}>
         <Text style={s.placeholderText}>Profile not found.</Text>

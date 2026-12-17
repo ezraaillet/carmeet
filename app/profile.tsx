@@ -1,26 +1,23 @@
-import * as ImagePicker from "expo-image-picker";
-
 import {
   ActivityIndicator,
-  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
   Text,
-  TextInput,
   View,
 } from "react-native";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as Linking from "expo-linking";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 
 import s from "@/styles/profilestyles";
 import { supabase } from "../database/supabase";
 import { useMapData } from "@/components/MapDataProvider";
+import { useUserAccount } from "@/components/UserAccountProvider";
 import { router, useLocalSearchParams } from "expo-router";
-import { useFocusEffect } from "@react-navigation/native";
+import { useFocusEffect, useIsFocused } from "@react-navigation/native";
 import {
   ensureMinimalProfileExists,
   hasMapProfileData,
@@ -40,8 +37,6 @@ type ProfileRow = {
   twitter_handle?: string | null;
   snapchat_handle?: string | null;
   banner_url?: string | null;
-  created_at?: string;
-  onboarded?: boolean | null;
 };
 
 type ProfileTab = "cars" | "meets";
@@ -57,567 +52,190 @@ type CarRow = {
   description: string | null;
   photo_url: string | null;
   is_primary: boolean | null;
+  is_sandbox?: boolean;
 };
 
-type MembershipRow = {
-  id: string;
-  user_id: string;
-  plan: "free" | "premium";
-  status: "active" | "inactive" | "cancelled" | "past_due" | "trialing";
+type GoingMeet = {
+  meet_id: string;
+  meets: {
+    title: string | null;
+    description: string | null;
+    location_name: string | null;
+    start_time: string | null;
+  } | null;
 };
 
-type ProfileCustomizationRow = {
-  user_id: string;
-  accent_color: string | null;
+type OwnedLoad<T> = {
+  owner: string;
+  data: T;
+  loading: boolean;
+  error: string | null;
 };
 
 const DEFAULT_ACCENT_COLOR = "#ef4444";
 export default function ProfileScreen() {
   const params = useLocalSearchParams<{ onboarding?: string }>();
+  const { account, isPremium: accountIsPremium } = useUserAccount();
+  const { myUserId, myEmail, authHydrated, sessionEpoch, profilesById } = useMapData();
+  const isFocused = useIsFocused();
+  const cachedSelfProfile = myUserId ? profilesById?.[myUserId] as ProfileRow | undefined : undefined;
+  const owner = JSON.stringify([authHydrated, myUserId, sessionEpoch]);
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
+  const emailRef = useRef(myEmail);
+  emailRef.current = myEmail;
 
-  const {
-    myUserId,
-    profilesById,
-    refresh,
-    loading: mapDataLoading,
-  } = useMapData();
-
-  const [profile, setProfile] = useState<ProfileRow | null>(null);
-  const [email, setEmail] = useState<string | null>(null);
-
-  const [username, setUsername] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
-  const [bio, setBio] = useState("");
-  const [instagramHandle, setInstagramHandle] = useState("");
-  const [tiktokHandle, setTiktokHandle] = useState("");
-  const [twitterHandle, setTwitterHandle] = useState("");
-  const [snapchatHandle, setSnapchatHandle] = useState("");
-  const [city, setCity] = useState<string | null>(null);
-  const [state, setState] = useState<string | null>(null);
-  const [bannerUrl, setBannerUrl] = useState<string | null>(null);
+  const [profileLoad, setProfileLoad] = useState<OwnedLoad<ProfileRow | null>>({
+    owner, data: null, loading: true, error: null,
+  });
   const [activeTab, setActiveTab] = useState<ProfileTab>("cars");
-  const [cars, setCars] = useState<CarRow[]>([]);
-  const [carsLoading, setCarsLoading] = useState(false);
-  const [carsError, setCarsError] = useState<string | null>(null);
-  const [showAddCar, setShowAddCar] = useState(false);
-  const [addingCar, setAddingCar] = useState(false);
-  const [carYear, setCarYear] = useState("");
-  const [carMake, setCarMake] = useState("");
-  const [carModel, setCarModel] = useState("");
-  const [carTrim, setCarTrim] = useState("");
-  const [carColor, setCarColor] = useState("");
-  const [carDescription, setCarDescription] = useState("");
-  const [carPhotoUrl, setCarPhotoUrl] = useState<string | null>(null);
-  const [carPhotoUploading, setCarPhotoUploading] = useState(false);
-  const [carIsPrimary, setCarIsPrimary] = useState(false);
-  const [editingCarId, setEditingCarId] = useState<string | null>(null);
-  const [deletingCarId, setDeletingCarId] = useState<string | null>(null);
-  const [membership, setMembership] = useState<MembershipRow | null>(null);
-  const [accentColor, setAccentColor] = useState(DEFAULT_ACCENT_COLOR);
-  const [goingMeets, setGoingMeets] = useState<any[]>([]);
-  const [meetsLoading, setMeetsLoading] = useState(false);
-  const [meetsError, setMeetsError] = useState<string | null>(null);
-  const [loadingLocal, setLoadingLocal] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [carsLoad, setCarsLoad] = useState<OwnedLoad<CarRow[]>>({
+    owner, data: [], loading: true, error: null,
+  });
+  const [meetsLoad, setMeetsLoad] = useState<OwnedLoad<GoingMeet[]>>({
+    owner, data: [], loading: true, error: null,
+  });
+  const [customization, setCustomization] = useState({ owner, accentColor: DEFAULT_ACCENT_COLOR });
 
-  const initials = useMemo(() => {
-    const src = displayName || username || email || "";
-    return src
-      .split(" ")
-      .map((p) => p[0])
-      .join("")
-      .slice(0, 2)
-      .toUpperCase();
-  }, [displayName, username, email]);
+  // Owner tags also hide old data during the render before effect cleanup runs.
+  const profile = authHydrated && profileLoad.owner === owner && profileLoad.data?.id === myUserId
+    ? profileLoad.data : null;
+  const cars = carsLoad.owner === owner ? carsLoad.data : [];
+  const carsLoading = carsLoad.owner !== owner || carsLoad.loading;
+  const carsError = carsLoad.owner === owner ? carsLoad.error : null;
+  const goingMeets = meetsLoad.owner === owner ? meetsLoad.data : [];
+  const meetsLoading = meetsLoad.owner !== owner || meetsLoad.loading;
+  const meetsError = meetsLoad.owner === owner ? meetsLoad.error : null;
+  const error = profileLoad.owner === owner ? profileLoad.error : null;
+  const loading = !profile && (profileLoad.owner !== owner || profileLoad.loading);
 
-  // Load email once (auth metadata)
   useEffect(() => {
-    let mounted = true;
-
-    (async () => {
-      const { data } = await supabase.auth.getUser();
-      if (!mounted) return;
-      setEmail(data.user?.email ?? null);
-    })();
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
-      if (!mounted) return;
-      setEmail(session?.user?.email ?? null);
-    });
-
-    return () => {
-      mounted = false;
-      sub.subscription.unsubscribe();
-    };
-  }, []);
-
-  // 1) Prefer cached profile from provider
-  // 2) If missing, ensure it exists in DB then refresh provider cache
-  useEffect(() => {
+    if (!authHydrated || !myUserId) return;
     let cancelled = false;
-
-    (async () => {
-      setError(null);
-
-      if (!myUserId) {
-        setProfile(null);
-        setLoadingLocal(false);
-        return;
+    const isCurrent = () => !cancelled && ownerRef.current === owner;
+    function hydrateProfile(row: ProfileRow) {
+      if (isCurrent() && row.id === myUserId) {
+        setProfileLoad({ owner, data: row, loading: false, error: null });
       }
-
-      // If provider already has it, use it immediately
-      const cached = profilesById?.[myUserId] as ProfileRow | undefined;
-      if (cached) {
-        if (!cancelled) {
-          setProfile(cached);
-          setUsername(cached.username ?? "");
-          setDisplayName(cached.display_name ?? "");
-          setPhotoUrl(cached.photo_url ?? null);
-          setBio(cached.bio ?? "");
-          setBannerUrl(cached.banner_url ?? null);
-          setInstagramHandle(cached.instagram_handle ?? "");
-          setTiktokHandle(cached.tiktok_handle ?? "");
-          setTwitterHandle(cached.twitter_handle ?? "");
-          setSnapchatHandle(cached.snapchat_handle ?? "");
-          setCity(cached.city ?? null);
-          setState(cached.state ?? null);
-          setLoadingLocal(false);
-        }
-        return;
-      }
-
-      // Otherwise: create/fetch just my profile row, then refresh provider cache
-      try {
-        setLoadingLocal(true);
-        const row = (await ensureMinimalProfileExists(myUserId)) as ProfileRow;
-
-        if (cancelled) return;
-
-        // Set local immediately
-        setProfile(row);
-        setUsername(row.username ?? "");
-        setDisplayName(row.display_name ?? "");
-        setPhotoUrl(row.photo_url ?? null);
-        setBio(row.bio ?? "");
-        setBannerUrl(row.banner_url ?? null);
-        setInstagramHandle(row.instagram_handle ?? "");
-        setTiktokHandle(row.tiktok_handle ?? "");
-        setTwitterHandle(row.twitter_handle ?? "");
-        setSnapchatHandle(row.snapchat_handle ?? "");
-        setCity(row.city ?? null);
-        setState(row.state ?? null);
-
-        // Ask provider to reload its cache (friends + nearby + profiles)
-        await refresh(myUserId);
-      } catch (e: any) {
-        if (!cancelled) setError(e?.message ?? "Failed to load profile.");
-      } finally {
-        if (!cancelled) setLoadingLocal(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [myUserId, profilesById, refresh]);
-
-  useEffect(() => {
-    if (!profile) return;
-
-    const shouldForceEdit =
-      params.onboarding === "1" || !hasMapProfileData(profile);
-
-    if (shouldForceEdit) {
-      router.push("/edit-profile");
     }
-  }, [params.onboarding, profile]);
 
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-
-      (async () => {
-        const { data } = await supabase.auth.getUser();
-        if (active && !data.user) {
-          router.replace("/auth?redirectTo=/profile");
+    if (cachedSelfProfile?.id === myUserId) {
+      hydrateProfile(cachedSelfProfile);
+    } else {
+      setProfileLoad({ owner, data: null, loading: true, error: null });
+      void (async () => {
+        try {
+          const row = await ensureMinimalProfileExists(myUserId, emailRef.current);
+          hydrateProfile(row as ProfileRow);
+        } catch (e: any) {
+          if (isCurrent()) {
+            setProfileLoad({ owner, data: null, loading: false, error: e?.message ?? "Failed to load profile." });
+          }
         }
       })();
+    }
+    return () => { cancelled = true; };
+  }, [authHydrated, myUserId, owner, cachedSelfProfile]);
 
-      return () => {
-        active = false;
-      };
-    }, [])
+  useEffect(() => {
+    if (!isFocused || !authHydrated) return;
+    if (!myUserId) {
+      router.replace("/auth?redirectTo=/profile");
+    } else if (profile?.id === myUserId &&
+      (params.onboarding === "1" || !hasMapProfileData(profile))) {
+      router.push("/edit-profile");
+    }
+  }, [isFocused, authHydrated, myUserId, params.onboarding, profile]);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!authHydrated || !myUserId || activeTab !== "cars") return;
+      let active = true;
+      const isCurrent = () => active && ownerRef.current === owner;
+      setCarsLoad((previous) => ({
+        owner, data: previous.owner === owner ? previous.data : [], loading: true, error: null,
+      }));
+      void (async () => {
+        try {
+          const { data, error: loadError } = await supabase
+            .from("cars")
+            .select("id, user_id, make, model, year, trim, color, description, photo_url, is_primary, is_sandbox")
+            .eq("user_id", myUserId)
+            .order("is_primary", { ascending: false })
+            .order("year", { ascending: false, nullsFirst: false });
+          if (loadError) throw loadError;
+          if (isCurrent()) setCarsLoad({ owner, data: (data ?? []) as CarRow[], loading: false, error: null });
+        } catch (e: any) {
+          if (isCurrent()) setCarsLoad({ owner, data: [], loading: false, error: e?.message ?? "Failed to load cars." });
+        }
+      })();
+      return () => { active = false; };
+    }, [authHydrated, myUserId, owner, activeTab])
   );
 
   useFocusEffect(
     useCallback(() => {
-      if (!myUserId) return;
-      void refresh(myUserId);
-    }, [myUserId, refresh])
+      if (!authHydrated || !myUserId || activeTab !== "meets") return;
+      let active = true;
+      const isCurrent = () => active && ownerRef.current === owner;
+      setMeetsLoad((previous) => ({
+        owner, data: previous.owner === owner ? previous.data : [], loading: true, error: null,
+      }));
+      void (async () => {
+        try {
+          const { data, error: loadError } = await supabase
+            .from("meet_attendees")
+            .select("meet_id, meets:meets!meet_attendees_meet_id_fkey(id, title, description, location_name, start_time, status)")
+            .eq("user_id", myUserId)
+            .eq("status", "going")
+            .order("start_time", { ascending: true, foreignTable: "meets" });
+          if (loadError) throw loadError;
+          if (isCurrent()) setMeetsLoad({ owner, data: (data ?? []) as unknown as GoingMeet[], loading: false, error: null });
+        } catch (e: any) {
+          if (isCurrent()) setMeetsLoad({ owner, data: [], loading: false, error: e?.message ?? "Failed to load meets." });
+        }
+      })();
+      return () => { active = false; };
+    }, [authHydrated, myUserId, owner, activeTab])
   );
-
-  const loadCars = useCallback(async () => {
-    if (!myUserId) return;
-    setCarsLoading(true);
-    setCarsError(null);
-
-    const { data, error: loadErr } = await supabase
-      .from("cars")
-      .select(
-        "id, user_id, make, model, year, trim, color, description, photo_url, is_primary"
-      )
-      .eq("user_id", myUserId)
-      .order("is_primary", { ascending: false })
-      .order("year", { ascending: false, nullsFirst: false });
-
-    if (loadErr) {
-      setCarsError(loadErr.message);
-      setCars([]);
-      setCarsLoading(false);
-      return;
-    }
-
-    setCars((data ?? []) as CarRow[]);
-    setCarsLoading(false);
-  }, [myUserId]);
-
-  useEffect(() => {
-    if (activeTab !== "cars") return;
-    void loadCars();
-  }, [activeTab, loadCars]);
-
-  const loadGoingMeets = useCallback(async () => {
-    if (!myUserId) return;
-    setMeetsLoading(true);
-    setMeetsError(null);
-    const { data, error: loadErr } = await supabase
-      .from("meet_attendees")
-      .select("meet_id, meets:meets!meet_attendees_meet_id_fkey(id, title, description, location_name, start_time, status)")
-      .eq("user_id", myUserId)
-      .eq("status", "going")
-      .order("start_time", { ascending: true, foreignTable: "meets" });
-    if (loadErr) {
-      setMeetsError(loadErr.message);
-      setGoingMeets([]);
-      setMeetsLoading(false);
-      return;
-    }
-    setGoingMeets(data ?? []);
-    setMeetsLoading(false);
-  }, [myUserId]);
-
-  useEffect(() => {
-    if (activeTab !== "meets") return;
-    void loadGoingMeets();
-  }, [activeTab, loadGoingMeets]);
 
   useFocusEffect(
     useCallback(() => {
-      if (activeTab !== "meets") return;
-      void loadGoingMeets();
-    }, [activeTab, loadGoingMeets])
+      if (!authHydrated || !myUserId) return;
+      let active = true;
+      void (async () => {
+        try {
+          const { data, error: loadError } = await supabase
+            .from("profile_customizations")
+            .select("user_id, accent_color")
+            .eq("user_id", myUserId)
+            .maybeSingle();
+          if (loadError) throw loadError;
+          if (active && ownerRef.current === owner) {
+            setCustomization({ owner, accentColor: data?.accent_color || DEFAULT_ACCENT_COLOR });
+          }
+        } catch {
+          if (active && ownerRef.current === owner) {
+            setCustomization({ owner, accentColor: DEFAULT_ACCENT_COLOR });
+          }
+        }
+      })();
+      return () => { active = false; };
+    }, [authHydrated, myUserId, owner])
   );
 
-  const loadMembership = useCallback(async () => {
-    if (!myUserId) {
-      setMembership(null);
-      return;
-    }
-
-    try {
-      const { data, error: loadErr } = await supabase
-        .from("user_memberships")
-        .select("id, user_id, plan, status")
-        .eq("user_id", myUserId)
-        .maybeSingle<MembershipRow>();
-
-      if (loadErr) throw loadErr;
-
-      setMembership(data ?? null);
-    } catch {
-      setMembership(null);
-    }
-  }, [myUserId]);
-
-  useEffect(() => {
-    if (!myUserId) return;
-    void loadMembership();
-  }, [myUserId, loadMembership]);
-
-  const loadCustomization = useCallback(async () => {
-    if (!myUserId) {
-      setAccentColor(DEFAULT_ACCENT_COLOR);
-      return;
-    }
-
-    const { data, error: loadErr } = await supabase
-      .from("profile_customizations")
-      .select("user_id, accent_color")
-      .eq("user_id", myUserId)
-      .maybeSingle<ProfileCustomizationRow>();
-
-    if (loadErr) {
-      return;
-    }
-
-    setAccentColor(data?.accent_color || DEFAULT_ACCENT_COLOR);
-  }, [myUserId]);
-
-  useEffect(() => {
-    if (!myUserId) return;
-    void loadCustomization();
-  }, [myUserId, loadCustomization]);
-
-  // -----------------------------
-  // Pick + upload avatar
-  // -----------------------------
-  async function uploadImageToStorage(
-    asset: ImagePicker.ImagePickerAsset,
-    bucket: string,
-    pathPrefix: string
-  ): Promise<string> {
-    const ext =
-      asset.fileName?.split(".").pop() || asset.uri.split(".").pop() || "jpg";
-
-    const path = `${pathPrefix}/${Date.now()}.${ext}`;
-
-    const contentType =
-      asset.mimeType ||
-      (ext === "png"
-        ? "image/png"
-        : ext === "jpg" || ext === "jpeg"
-        ? "image/jpeg"
-        : "image/*");
-
-    const response = await fetch(asset.uri);
-    const arrayBuffer = await response.arrayBuffer();
-
-    const { error: upErr } = await supabase.storage
-      .from(bucket)
-      .upload(path, arrayBuffer, {
-        contentType,
-        upsert: true,
-      });
-
-    if (upErr) throw upErr;
-
-    const { data } = supabase.storage.from(bucket).getPublicUrl(path);
-    return data.publicUrl;
-  }
-
-  async function uploadImageToStoragePath(
-    asset: ImagePicker.ImagePickerAsset,
-    bucket: string,
-    path: string
-  ): Promise<string> {
-    const contentType = asset.mimeType || "image/jpeg";
-    const response = await fetch(asset.uri);
-    const arrayBuffer = await response.arrayBuffer();
-
-    const { error: upErr } = await supabase.storage
-      .from(bucket)
-      .upload(path, arrayBuffer, {
-        contentType,
-        upsert: true,
-      });
-
-    if (upErr) throw upErr;
-
-    const { data } = supabase.storage.from(bucket).getPublicUrl(path);
-    return data.publicUrl;
-  }
-
-  async function pickCarImage() {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (perm.status !== "granted") {
-      Alert.alert("Permission needed", "We need access to your photos.");
-      return;
-    }
-
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: "images",
-      allowsEditing: true,
-      aspect: [4, 3],
-      quality: 0.9,
-    });
-
-    if (result.canceled || !result.assets[0]) return;
-
-    try {
-      if (!myUserId) throw new Error("No user id");
-      setCarPhotoUploading(true);
-      const uploadedUrl = editingCarId
-        ? await uploadImageToStoragePath(
-            result.assets[0],
-            "avatars",
-            `${myUserId}/cars/${editingCarId}.jpg`
-          )
-        : await uploadImageToStorage(result.assets[0], "avatars", `${myUserId}/cars`);
-      setCarPhotoUrl(uploadedUrl);
-    } catch (e: any) {
-      Alert.alert("Upload failed", e?.message ?? "Unknown error");
-    } finally {
-      setCarPhotoUploading(false);
-    }
-  }
-
-  function resetAddCarForm() {
-    setCarYear("");
-    setCarMake("");
-    setCarModel("");
-    setCarTrim("");
-    setCarColor("");
-    setCarDescription("");
-    setCarPhotoUrl(null);
-    setCarPhotoUploading(false);
-    setCarIsPrimary(false);
-    setEditingCarId(null);
-  }
-
-  function beginEditCar(car: CarRow) {
-    setShowAddCar(true);
-    setEditingCarId(car.id);
-    setCarYear(car.year ? String(car.year) : "");
-    setCarMake(car.make ?? "");
-    setCarModel(car.model ?? "");
-    setCarTrim(car.trim ?? "");
-    setCarColor(car.color ?? "");
-    setCarDescription(car.description ?? "");
-    setCarPhotoUrl(car.photo_url ?? null);
-    setCarIsPrimary(Boolean(car.is_primary));
-  }
-
-  async function saveCar() {
-    if (!myUserId) return;
-    if (!editingCarId && !isPremium && cars.length >= 1) {
-      Alert.alert(
-        "Premium feature",
-        "Free members can add 1 car. Upgrade to Premium to add multiple cars."
-      );
-      return;
-    }
-
-    const parsedYear = Number.parseInt(carYear.trim(), 10);
-    if (!carMake.trim() || !carModel.trim() || Number.isNaN(parsedYear)) {
-      Alert.alert(
-        "Missing info",
-        "Please enter year, make, and model before saving."
-      );
-      return;
-    }
-
-    setAddingCar(true);
-    setCarsError(null);
-
-    const insertPayload = {
-      year: parsedYear,
-      make: carMake.trim(),
-      model: carModel.trim(),
-      trim: carTrim.trim() || null,
-      color: carColor.trim() || null,
-      description: carDescription.trim() || null,
-      photo_url: carPhotoUrl,
-      is_primary: carIsPrimary,
-    };
-
-    if (editingCarId) {
-      const { error: updateErr } = await supabase
-        .from("cars")
-        .update(insertPayload)
-        .eq("id", editingCarId)
-        .eq("user_id", myUserId);
-
-      if (updateErr) {
-        setCarsError(updateErr.message || "Could not update car.");
-        setAddingCar(false);
-        return;
-      }
-
-      if (carIsPrimary) {
-        await supabase
-          .from("cars")
-          .update({ is_primary: false })
-          .eq("user_id", myUserId)
-          .neq("id", editingCarId)
-          .eq("is_primary", true);
-      }
-    } else {
-      const { data: inserted, error: insertErr } = await supabase
-        .from("cars")
-        .insert({ ...insertPayload, user_id: myUserId })
-        .select(
-          "id, user_id, make, model, year, trim, color, description, photo_url, is_primary"
-        )
-        .single<CarRow>();
-
-      if (insertErr || !inserted) {
-        setCarsError(insertErr?.message ?? "Could not save car.");
-        setAddingCar(false);
-        return;
-      }
-
-      if (inserted.is_primary) {
-        await supabase
-          .from("cars")
-          .update({ is_primary: false })
-          .eq("user_id", myUserId)
-          .neq("id", inserted.id)
-          .eq("is_primary", true);
-      }
-    }
-
-    setShowAddCar(false);
-    resetAddCarForm();
-    await loadCars();
-    setAddingCar(false);
-  }
-
-  async function deleteCar(car: CarRow) {
-    if (!myUserId) return;
-
-    setDeletingCarId(car.id);
-    setCarsError(null);
-
-    const { error: deleteErr } = await supabase
-      .from("cars")
-      .delete()
-      .eq("id", car.id)
-      .eq("user_id", myUserId);
-
-    if (!deleteErr) {
-      await supabase.storage
-        .from("avatars")
-        .remove([`${myUserId}/cars/${car.id}.jpg`]);
-    } else {
-      setCarsError(deleteErr.message || "Could not delete car.");
-    }
-
-    if (editingCarId === car.id) {
-      setShowAddCar(false);
-      resetAddCarForm();
-    }
-
-    await loadCars();
-    setDeletingCarId(null);
-  }
-
-  const loading = !profile && (loadingLocal || mapDataLoading);
-  const hasLocation = Boolean(city || state);
-  const locationText = [city, state].filter(Boolean).join(", ");
-  const membershipPlan = membership?.plan ?? "free";
-  const membershipStatus = membership?.status ?? "inactive";
-  const isPremium = membershipPlan === "premium" && membershipStatus === "active";
-  const canAddAnotherCar = isPremium || cars.length === 0 || Boolean(editingCarId);
-  // Car CRUD is intentionally kept wired, but its main-list controls are hidden for the simplified Cars tab UI.
-  const hiddenCarCrudState = {
-    beginEditCar,
-    deleteCar,
-    canAddAnotherCar,
-    deletingCarId,
-  };
-  void hiddenCarCrudState;
-  const appliedAccentColor = isPremium ? accentColor : DEFAULT_ACCENT_COLOR;
+  const username = profile?.username ?? "";
+  const displayName = profile?.display_name ?? "";
+  const photoUrl = profile?.photo_url;
+  const bio = profile?.bio ?? "";
+  const bannerUrl = profile?.banner_url;
+  const hasLocation = Boolean(profile?.city || profile?.state);
+  const locationText = [profile?.city, profile?.state].filter(Boolean).join(", ");
+  const initials = (displayName || username || myEmail || "")
+    .split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase();
+  const isPremium = account?.userId === myUserId && accountIsPremium;
+  const appliedAccentColor = isPremium && customization.owner === owner
+    ? customization.accentColor : DEFAULT_ACCENT_COLOR;
 
   function renderTabButton(label: string, tab: ProfileTab) {
     const selected = activeTab === tab;
@@ -646,151 +264,49 @@ export default function ProfileScreen() {
     {
       key: "instagram",
       icon: "instagram",
-      handle: normalizedHandle(profile?.instagram_handle ?? instagramHandle),
+      handle: normalizedHandle(profile?.instagram_handle),
       url: (handle: string) => `https://instagram.com/${handle}`,
     },
     {
       key: "tiktok",
       icon: "music-note",
-      handle: normalizedHandle(profile?.tiktok_handle ?? tiktokHandle),
+      handle: normalizedHandle(profile?.tiktok_handle),
       url: (handle: string) => `https://www.tiktok.com/@${handle}`,
     },
     {
       key: "twitter",
       icon: "twitter",
-      handle: normalizedHandle(profile?.twitter_handle ?? twitterHandle),
+      handle: normalizedHandle(profile?.twitter_handle),
       url: (handle: string) => `https://x.com/${handle}`,
     },
     {
       key: "snapchat",
       icon: "snapchat",
-      handle: normalizedHandle(profile?.snapchat_handle ?? snapchatHandle),
+      handle: normalizedHandle(profile?.snapchat_handle),
       url: (handle: string) => `https://www.snapchat.com/add/${handle}`,
     },
-  ].filter((social) => Boolean(social.handle));
+  ].filter((social) => isPremium && Boolean(social.handle));
 
   function renderCarsSection() {
     return (
       <View style={s.carsSection}>
-        {showAddCar ? (
-          <View style={s.addCarCard}>
-            <View style={s.field}>
-              <Text style={s.label}>Year *</Text>
-              <TextInput
-                value={carYear}
-                onChangeText={setCarYear}
-                keyboardType="number-pad"
-                placeholder="2020"
-                style={s.input}
-              />
+        {profile?.id === myUserId ? (
+          <Pressable
+            onPress={() => router.push({ pathname: "/edit-profile", params: { section: "cars" } })}
+            style={({ pressed }) => [s.carsManagerCard, pressed && s.carsManagerCardPressed]}
+            accessibilityRole="button"
+            accessibilityLabel="Manage cars"
+          >
+            <View style={s.carsManagerIconWrap}>
+              <MaterialCommunityIcons name="car-multiple" size={22} color="#ef4444" />
             </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Make *</Text>
-              <TextInput
-                value={carMake}
-                onChangeText={setCarMake}
-                placeholder="Honda"
-                style={s.input}
-              />
+            <View style={s.carsManagerCopy}>
+              <Text style={s.carsManagerTitle}>Manage your garage</Text>
+              <Text style={s.carsManagerSubtitle}>Add or update your cars</Text>
             </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Model *</Text>
-              <TextInput
-                value={carModel}
-                onChangeText={setCarModel}
-                placeholder="Civic"
-                style={s.input}
-              />
-            </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Trim</Text>
-              <TextInput
-                value={carTrim}
-                onChangeText={setCarTrim}
-                placeholder="Sport"
-                style={s.input}
-              />
-            </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Color</Text>
-              <TextInput
-                value={carColor}
-                onChangeText={setCarColor}
-                placeholder="Blue"
-                style={s.input}
-              />
-            </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Description</Text>
-              <TextInput
-                value={carDescription}
-                onChangeText={setCarDescription}
-                placeholder="Notes about the build"
-                multiline
-                style={[s.input, s.textarea]}
-              />
-            </View>
-
-            <View style={s.field}>
-              <Text style={s.label}>Car Photo</Text>
-              {carPhotoUrl ? (
-                <Image source={{ uri: carPhotoUrl }} style={s.addCarPhotoPreview} />
-              ) : null}
-              <Pressable
-                onPress={pickCarImage}
-                disabled={carPhotoUploading}
-                style={[s.secondaryBtn, carPhotoUploading && { opacity: 0.7 }]}
-              >
-                {carPhotoUploading ? (
-                  <ActivityIndicator />
-                ) : (
-                  <Text style={s.secondaryBtnText}>
-                    {carPhotoUrl ? "Change Photo" : "Choose Photo"}
-                  </Text>
-                )}
-              </Pressable>
-            </View>
-
-            <Pressable
-              onPress={() => setCarIsPrimary((prev) => !prev)}
-              style={[
-                s.primaryToggle,
-                carIsPrimary && s.primaryToggleActive,
-              ]}
-            >
-              <Text
-                style={[
-                  s.primaryToggleText,
-                  carIsPrimary && s.primaryToggleTextActive,
-                ]}
-              >
-                {carIsPrimary
-                  ? "Primary car: Yes"
-                  : "Set as primary car"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={saveCar}
-              disabled={addingCar}
-              style={[s.primaryBtn, addingCar && { opacity: 0.7 }]}
-            >
-              {addingCar ? (
-                <ActivityIndicator />
-              ) : (
-                <Text style={s.primaryBtnText}>
-                  {editingCarId ? "Update Car" : "Save Car"}
-                </Text>
-              )}
-            </Pressable>
-          </View>
+            <MaterialCommunityIcons name="chevron-right" size={22} color="#aaa" />
+          </Pressable>
         ) : null}
-
         {carsError ? <Text style={s.error}>{carsError}</Text> : null}
 
         {carsLoading ? (
@@ -810,6 +326,7 @@ export default function ProfileScreen() {
               car.color,
               car.trim,
               car.is_primary ? "Primary" : null,
+              car.is_sandbox ? "Sandbox test car" : null,
             ]
               .filter(Boolean)
               .join(" • ");
@@ -842,8 +359,6 @@ export default function ProfileScreen() {
     );
   }
 
-
-
   function renderMeetsSection() {
     return (
       <View style={s.sectionCard}>
@@ -870,10 +385,7 @@ export default function ProfileScreen() {
     );
   }
 
-  // -----------------------------
-  // UI
-  // -----------------------------
-  if (!myUserId) {
+  if (!authHydrated || !myUserId) {
     return (
       <View style={s.center}>
         <ActivityIndicator />
@@ -989,7 +501,6 @@ export default function ProfileScreen() {
             </View>
           ) : null}
         </View>
-
 
         <View style={s.tabRow}>
           {renderTabButton("Cars", "cars")}

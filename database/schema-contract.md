@@ -82,6 +82,27 @@ Observed app-facing fields:
 - `status`
 - `created_at`
 - `updated_at`
+- `creation_request_id` (nullable UUID, immutable after insert)
+
+`create_meet` returns a `public.meets` row and accepts the original 11 required
+arguments plus trailing `p_request_id uuid DEFAULT NULL`. There is one signature,
+not an overload; shipped callers omitting the key and explicit null-key calls
+continue to create a new meet each time. Execution remains authenticated-only.
+
+A non-null key is unique per `created_by`. Creation locks the authenticated
+owner's profile row before lookup/insert, matching the resource-scope trigger's
+lock. The same owner/key returns the existing row without updates, another insert,
+repeated notifications, or re-running insert caps/rate limits. Different payloads
+are first-write-wins; a different key intentionally creates a new meet, subject to
+all normal limits. Another owner using the same UUID cannot retrieve or claim the
+first owner's meet. Replay still requires authentication, an unrestricted account,
+and current entitlement for the stored row's scope: sandbox access for a test meet,
+production premium for a real meet. It never promotes or reclassifies test data.
+
+Clients should keep one request UUID per creation attempt and retain the exact
+payload after failure for retries. Failed inserts roll back without consuming a
+key. Keys live only as long as their meet row: deleting a meet frees its key, so a
+later retry can create a new meet. This row-lifetime limitation is intentional.
 
 ### `meet_attendees`
 
@@ -107,6 +128,36 @@ Observed app-facing fields:
 - `plan`
 - `status`
 
+Billing fields include `provider`, `provider_customer_id`, `provider_product_id`,
+`provider_subscription_id`, `billing_provider`, `billing_environment`,
+`billing_entitlement_id`, `current_period_end`, `last_billing_event_id`, and
+`billing_updated_at`. Only server-side reconciliation may update memberships.
+`current_period_end` is a verified access deadline, including finite grace
+verification leases; it is null for verified lifetime access. SQL gates use
+`has_active_premium(uuid)`, not plan/status alone. This helper never accepts
+sandbox access as production paid authorization.
+
+### Billing Internal State
+
+`billing_events.processed_at` is committed in the same transaction as the full
+membership reconciliation batch. Existing rows without this marker are retryable.
+`billing_reconciliation_state` reserves per-user generations before provider
+requests; stale generations cannot apply. `billing_configuration` independently
+pins the database to `PRODUCTION` or, on a separate test project, `SANDBOX`.
+Clients cannot access or mutate these internal tables. Only service-role RPCs
+`reserve_billing_reconciliation` and `apply_billing_reconciliation` process batches.
+
+`sandbox_billing_access` separately stores verified Apple sandbox access with a
+maximum renewable 15-minute lease. Clients can read only their own grant and
+cannot write or extend it. `get_my_billing_access()` returns current own-session
+access with `accessScope` (`production`, `sandbox`, `none`), while purchase/restore
+reconciliation confirms RevenueCat purchases only, not preserved manual grants.
+`billing_configuration.sandbox_enabled` and `sandbox_lease_seconds` are server
+controls, not client flags. `meets`, `cars`, and `profile_customizations` have
+immutable `is_sandbox` markers. Restricted resource predicates and triggers, not
+the UI's effective access flag, authorize paid operations and prevent promotion
+or exposure of test resources to ordinary users.
+
 ### `profile_customizations`
 
 Used for premium accent/profile outline color.
@@ -123,6 +174,10 @@ Stores one or more Expo push tokens per user/device for remote notifications.
 ### `notification_events`
 
 Server-managed queue of friend and meet events waiting for Expo push delivery.
+
+### `billing_events`
+
+Idempotency log for RevenueCat webhook events. Service-role access only.
 
 ### `user_blocks`
 
