@@ -1165,7 +1165,7 @@ const profileStyles = StyleSheet.create({
   },
 
   homePrivacyRadiusValue: {
-    color: colors.gunmetal,
+    color: colors.offwhite,
     fontSize: 14,
     fontWeight: "800",
     textAlign: "center",
