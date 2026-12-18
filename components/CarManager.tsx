@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Alert, Image, Pressable, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, Text, TextInput, View } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import { Image } from "expo-image";
 import { supabase } from "@/database/supabase";
 import s from "@/styles/profilestyles";
 import { colors } from "@/styles/themes";
@@ -296,7 +297,7 @@ export default function CarManager({ userId, isPremium, accessScope, onUpgrade }
               setForm(previous => previous ? { ...previous, [field]: value } : null);
           }} />
       </View>)}
-      {form.photo_url ? <Image accessibilityLabel="Car photo preview" source={{ uri: form.photo_url }} style={s.addCarPhotoPreview} /> : null}
+      {form.photo_url ? <Image accessibilityLabel="Car photo preview" source={{ uri: form.photo_url }} style={s.addCarPhotoPreview} cachePolicy="memory-disk" /> : null}
       {action(form.photo_url ? "Change photo" : "Choose photo", () => void pickPhoto(), false, false, busy === "photo")}
       <Pressable accessibilityRole="checkbox" accessibilityLabel="Primary car" accessibilityState={{ checked: form.is_primary, disabled: Boolean(busy) }} disabled={Boolean(busy)}
         onPress={() => {
@@ -311,7 +312,7 @@ export default function CarManager({ userId, isPremium, accessScope, onUpgrade }
     </View> : null}
     {loaded && cars.length === 0 ? <Text style={s.placeholderText}>No cars added yet.</Text> : null}
     {cars.map(car => <View key={car.id} style={s.carCard}>
-      {car.photo_url ? <Image accessibilityLabel={`${car.make} ${car.model} photo`} source={{ uri: car.photo_url }} style={[s.carImage, { borderRadius: 14 }]} /> : null}
+      {car.photo_url ? <Image accessibilityLabel={`${car.make} ${car.model} photo`} source={{ uri: car.photo_url }} style={[s.carImage, { borderRadius: 14 }]} cachePolicy="memory-disk" /> : null}
       <View style={s.carContent}>
         <Text style={s.carTitle}>{[car.year, car.make, car.model].filter(Boolean).join(" ")}</Text>
         {car.is_sandbox ? <Text style={s.carMeta}>Sandbox test car</Text> : null}

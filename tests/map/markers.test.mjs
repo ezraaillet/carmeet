@@ -53,6 +53,7 @@ test('image errors, URI replacement and silent image timeouts render fallback an
   f.setRoot(UserMapMarker, { avatar: { ...avatar, uri: 'replacement' }, coordinate });
   layout(f); f.render();
   assert.equal(image(f).props.source.uri, 'replacement');
+  assert.equal(image(f).props.cachePolicy, 'memory-disk');
   f.advance(3000);
   f.setRoot(UserMapMarker, { avatar: { ...avatar, uri: 'replacement' }, coordinate: { latitude: 32, longitude: -92 } });
   f.advance(1600);

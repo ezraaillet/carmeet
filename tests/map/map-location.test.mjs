@@ -53,6 +53,7 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
   const dependencies = {
     react: f.react, 'react/jsx-runtime': f.runtime,
     'react-native': { ...native, Platform: { OS: platform } },
+    'expo-image': { Image: 'Image' },
     'react-native-maps': { __esModule: true, default: 'MapView', Marker: 'Marker', PROVIDER_GOOGLE: 'google' },
     'expo-location': {
       Accuracy: { High: 'high', BestForNavigation: 'navigation' },

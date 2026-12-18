@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Image, Platform, Text, View } from "react-native";
+import { Platform, Text, View } from "react-native";
+import { Image } from "expo-image";
 import { Marker, type MapMarkerProps as MarkerProps } from "react-native-maps";
 import styles from "@/styles/mapstyles";
 
@@ -43,6 +44,7 @@ function MarkerAvatar({
     <Image
       source={{ uri: avatar.uri }}
       style={cluster ? styles.clusterAvatarImage : styles.userPinAvatarImage}
+      cachePolicy="memory-disk"
       onLoad={() => setLoaded(true)}
       onError={() => setFailed(true)}
     />

@@ -5,7 +5,6 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
-  Image,
   KeyboardAvoidingView,
   Modal,
   PanResponder,
@@ -19,6 +18,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { Image } from "expo-image";
 import {
   Car,
   FriendRelationshipState,
@@ -1904,10 +1904,11 @@ export default function MapScreen() {
         </View>
 
         {selectedMeet.cover_image_url ? (
-          <Image
-            source={{ uri: selectedMeet.cover_image_url }}
-            style={styles.meetDetailCoverImage}
-            resizeMode="cover"
+                         <Image
+                           source={{ uri: selectedMeet.cover_image_url }}
+                           style={styles.meetDetailCoverImage}
+                           cachePolicy="memory-disk"
+                           resizeMode="cover"
           />
         ) : null}
 
@@ -2963,6 +2964,7 @@ export default function MapScreen() {
                             styles.meetAttendeeAvatar,
                             { borderColor: avatar.borderColor ?? colors.primary },
                           ]}
+                          cachePolicy="memory-disk"
                         />
                       ) : (
                         <View
@@ -3216,6 +3218,7 @@ export default function MapScreen() {
                   <Image
                     source={{ uri: publicProfileHeroUri }}
                     style={styles.publicProfileHeroImage}
+                    cachePolicy="memory-disk"
                   />
                 ) : null}
                 <View style={styles.publicProfileHeroScrim} />
@@ -3238,6 +3241,7 @@ export default function MapScreen() {
                         ? { borderColor: selectedProfile.accent_color }
                         : null,
                     ]}
+                    cachePolicy="memory-disk"
                   />
                 ) : (
                   <View
@@ -3541,6 +3545,7 @@ export default function MapScreen() {
                           <Image
                             source={{ uri: car.photo_url }}
                             style={styles.publicProfileCarImage}
+                            cachePolicy="memory-disk"
                           />
                         ) : (
                           <View

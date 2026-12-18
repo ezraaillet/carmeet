@@ -139,6 +139,7 @@ function fixture(options = {}) {
       requestMediaLibraryPermissionsAsync: async () => ({ status: 'granted' }),
       launchImageLibraryAsync: () => options.picker ? options.picker() : Promise.resolve({ canceled: false, assets: [{ uri: 'file:///photo.jpg', mimeType: 'image/jpeg' }] }),
     },
+    'expo-image': { Image: 'Image' },
     'expo-location': {
       Accuracy: { High: 'high' },
       requestForegroundPermissionsAsync: async () => ({ status: 'granted' }),

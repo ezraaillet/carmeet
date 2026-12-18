@@ -196,6 +196,7 @@ export async function markerModule(host, platform = 'ios') {
   return loadTs('components/map/UserMapMarker.tsx', {
     react: host.react, 'react/jsx-runtime': host.runtime,
     'react-native': { ...native, Platform: { OS: platform } },
+    'expo-image': { Image: 'Image' },
     'react-native-maps': { Marker: 'Marker' }, '@/styles/mapstyles': {},
   }, host.clock);
 }
