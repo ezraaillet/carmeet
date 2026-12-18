@@ -16,7 +16,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { ComponentProps } from "react";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -82,7 +82,7 @@ type SettingsSection =
 const DEFAULT_ACCENT_COLOR = "#ef4444";
 const HOME_PRIVACY_MIN_MILES = 0.05;
 const HOME_PRIVACY_MAX_MILES = 2;
-const HOME_PRIVACY_STEP_MILES = 0.05;
+const HOME_PRIVACY_STEP_MILES = 0.01;
 const ACCENT_COLOR_PRESETS = [
   "#ef4444",
   "#dc2626",
@@ -114,21 +114,31 @@ function HomePrivacyRadiusSlider({
   onChange: (value: number) => void;
 }) {
   const [width, setWidth] = useState(0);
+  const trackRef = useRef<any>(null);
+  const trackLeftRef = useRef(0);
   const fraction = (value - min) / (max - min);
-  const updateFromX = useCallback((x: number) => {
+  const updateFromX = useCallback((pageX: number) => {
     if (!width) return;
+    const x = pageX - trackLeftRef.current;
     const raw = min + Math.max(0, Math.min(1, x / width)) * (max - min);
     onChange(Math.round(raw / step) * step);
   }, [max, min, onChange, step, width]);
   const responder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
-    onPanResponderGrant: (event) => updateFromX(event.nativeEvent.locationX),
-    onPanResponderMove: (event) => updateFromX(event.nativeEvent.locationX),
+    onPanResponderGrant: (_event, gestureState) => {
+      trackRef.current?.measureInWindow((x: number) => {
+        trackLeftRef.current = x;
+        updateFromX(gestureState.x0);
+      });
+    },
+    onPanResponderMove: (_event, gestureState) => updateFromX(gestureState.moveX),
+    onPanResponderRelease: (_event, gestureState) => updateFromX(gestureState.moveX),
   }), [updateFromX]);
 
   return (
     <View
+      ref={trackRef}
       onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
       {...responder.panHandlers}
       style={s.homePrivacySlider}
