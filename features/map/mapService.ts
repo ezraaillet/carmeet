@@ -38,7 +38,7 @@ export async function fetchUserMarkerCardData(
     supabase
       .from("profiles")
       .select(
-        "id, username, display_name, photo_url, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, profile_visibility, location_visibility"
+        "id, username, display_name, photo_url, banner_url, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, profile_visibility, location_visibility"
       )
       .eq("id", userId)
       .maybeSingle<Profile>(),

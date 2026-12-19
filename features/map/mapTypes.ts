@@ -12,6 +12,7 @@ export type Profile = {
   username: string | null;
   display_name: string | null;
   photo_url: string | null;
+  banner_url?: string | null;
   bio?: string | null;
   city?: string | null;
   state?: string | null;

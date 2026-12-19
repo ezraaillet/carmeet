@@ -109,7 +109,7 @@ function newOwner(uid: string | null, epoch: number, sessionId: string | null = 
 }
 
 const MapDataContext = createContext<MapDataState | null>(null);
-const profileColumns = "id, username, display_name, photo_url, profile_visibility, location_visibility, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, onboarded";
+const profileColumns = "id, username, display_name, photo_url, banner_url, profile_visibility, location_visibility, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, onboarded";
 const ownPrivacyColumns = "user_id, lat, lng, radius_m";
 const meetColumns = "id, title, description, cover_image_url, location_name, address, latitude, longitude, start_time, end_time, created_by, is_public, is_sandbox, max_attendees, status, created_at, updated_at";
 
