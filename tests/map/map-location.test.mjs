@@ -23,6 +23,7 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
   const uploads = [];
   const readyEvents = [];
   const meetRefreshes = [];
+  const rpcRequests = [];
   const api = {
     getUser: () => initialAuth?.promise ?? Promise.resolve({ id: owner }),
     getSession: async () => ({ data: { session: { user: { id: owner }, access_token: `fake-${owner}` } }, error: null }),
@@ -31,10 +32,13 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
     current: never,
     watch: async () => {},
     upload: async () => ({ error: null }),
-      card: async id => [
-        { data: profile(id) }, { data: [] }, { data: {} }, { data: null }, { data: null },
-      ],
-      cars: async () => ({ data: [], error: null }),
+    card: async id => [
+      { data: profile(id) }, { data: [] }, { data: {} }, { data: null }, { data: null },
+    ],
+    cars: async () => ({ data: [], error: null }),
+    readableProfiles: async ids => ({ data: ids.map(profile), error: null }),
+    presentations: async () => ({ data: [], error: null }),
+    openSettings: async () => {},
   };
   const refreshMeets = async uid => { meetRefreshes.push(uid); };
   const setMyMarkerReady = value => readyEvents.push(value);
@@ -52,7 +56,7 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
   const router = { navigate() {}, replace() {}, push() {} };
   const dependencies = {
     react: f.react, 'react/jsx-runtime': f.runtime,
-    'react-native': { ...native, Platform: { OS: platform } },
+    'react-native': { ...native, Platform: { OS: platform }, Linking: { openSettings: () => api.openSettings() } },
     'expo-image': { Image: 'Image' },
     'react-native-maps': { __esModule: true, default: 'MapView', Marker: 'Marker', PROVIDER_GOOGLE: 'google' },
     'expo-location': {
@@ -88,6 +92,7 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
         getSession: () => api.getSession(),
       },
       from(table) {
+        assert.ok(!['profiles', 'user_memberships', 'profile_customizations'].includes(table), 'Map profiles must use privacy-safe RPCs');
         if (api.from) return api.from(table);
         assert.equal(table, 'locations');
         return { upsert(payload) {
@@ -99,12 +104,26 @@ async function fixture({ initialAuth, permission = 'granted', platform = 'ios' }
           };
         } };
       },
+      rpc(name, args) {
+        const query = { name, args, columns: '' };
+        return {
+          select(columns) { query.columns = columns; return this; },
+          then(resolve, reject) {
+            return Promise.resolve().then(() => {
+              rpcRequests.push(query);
+              if (name === 'get_readable_profiles') return api.readableProfiles(args.p_user_ids);
+              assert.equal(name, 'get_profile_presentations');
+              return api.presentations(args.p_user_ids);
+            }).then(resolve, reject);
+          },
+        };
+      },
     } },
   };
   const screen = await loadTs('app/map.tsx', dependencies, f.clock);
   f.setRoot(screen.default);
   return Object.assign(f, {
-    api, subscriptions, published, uploads, readyEvents, meetRefreshes,
+    api, subscriptions, published, uploads, readyEvents, meetRefreshes, rpcRequests,
     async ready() { await f.drain(); await f.drain(); },
     async auth(id, { updateProvider = true, newSession = false, event = 'SIGNED_IN' } = {}) {
       const changed = id !== owner || newSession;
@@ -273,16 +292,25 @@ test('same-UID new-session attendee responses cannot overwrite the new session l
     start_time: new Date().toISOString(), status: 'upcoming', is_public: true };
   const oldProfiles = deferred();
   let profileReads = 0;
+  const attendanceQueries = [];
+  f.api.readableProfiles = ids => {
+    assert.deepEqual(ids, ['attendee']);
+    return ++profileReads === 1 ? oldProfiles.promise
+      : Promise.resolve({ data: [{ ...profile('attendee'), display_name: 'New session attendee' }], error: null });
+  };
   f.api.from = table => {
-    const response = table === 'meet_attendees'
-      ? Promise.resolve({ data: [{ user_id: 'attendee', status: 'going', updated_at: new Date().toISOString() }] })
-      : table === 'profiles'
-        ? ++profileReads === 1 ? oldProfiles.promise
-          : Promise.resolve({ data: [{ ...profile('attendee'), display_name: 'New session attendee' }] })
-        : Promise.resolve({ data: [] });
+    assert.equal(table, 'meet_attendees');
+    const query = { orders: [], range: null };
     return {
-      select() { return this; }, eq() { return this; }, order() { return this; }, in() { return this; },
-      then(resolve, reject) { return response.then(resolve, reject); },
+      select() { return this; },
+      eq(column, value) { assert.deepEqual([column, value], ['meet_id', 'meet']); return this; },
+      order(...args) { query.orders.push(args); return this; },
+      range(start, end) { query.range = [start, end]; return this; },
+      then(resolve, reject) {
+        attendanceQueries.push(query);
+        const rows = [{ user_id: 'attendee', status: 'going', updated_at: new Date().toISOString() }];
+        return Promise.resolve({ data: rows.slice(query.range[0], query.range[1] + 1), error: null }).then(resolve, reject);
+      },
     };
   };
   f.provider({ meets: [meet] });
@@ -290,6 +318,7 @@ test('same-UID new-session attendee responses cannot overwrite the new session l
   f.pin('meet-meet').props.onPress({}); f.render();
   f.button('View meet attendees').props.onPress(); f.render(); await f.drain();
   assert.equal(profileReads, 1);
+  assert.deepEqual(attendanceQueries[0], { orders: [['updated_at', { ascending: false }], ['user_id', { ascending: true }]], range: [0, 499] });
   await f.auth('A', { newSession: true });
   assert.equal(f.map().key, 'map-A-2');
   assert.equal(f.nodes(node => node.type === 'Modal' && node.props.visible).length, 0);
@@ -303,6 +332,8 @@ test('same-UID new-session attendee responses cannot overwrite the new session l
   await f.drain();
   assert.match(text(f.tree), /New session attendee/);
   assert.doesNotMatch(text(f.tree), /Old session attendee/);
+  assert.equal(profileReads, 2);
+  assert.equal(f.rpcRequests.filter(q => q.name === 'get_profile_presentations').length, 2);
   f.unmount();
 });
 
@@ -417,6 +448,11 @@ test('hanging GPS and permission requests settle to actionable UI rather than an
   await denied.ready();
   assert.match(text(denied.tree), /Location permission is denied/);
   assert.equal(denied.subscriptions.length, 0);
+  assert.ok(denied.map(), 'Denied location does not block browsing');
+  let openedSettings = 0;
+  denied.api.openSettings = async () => { openedSettings++; };
+  await denied.button('Open location Settings').props.onPress();
+  assert.equal(openedSettings, 1);
   denied.api.permission = async () => ({ status: 'granted' });
   denied.nodes(node => node.type === 'Pressable' && text(node) === 'Try again')[0].props.onPress();
   denied.render(); await denied.ready();

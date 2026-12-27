@@ -1,0 +1,22 @@
+appId: com.ezraaillet.cruizr
+name: Private meet invitation
+env:
+  E2E_EMAIL: ${E2E_GUEST_EMAIL}
+  E2E_PASSWORD: ${E2E_GUEST_PASSWORD}
+---
+- launchApp:
+    clearState: true
+    permissions:
+      location: inuse
+      notifications: deny
+- runFlow: ../helpers/login.yaml
+- tapOn:
+    id: "open-notifications"
+- assertVisible: ".*E2E Private Cruise.*"
+- tapOn: "Accept meet invitation Private meet invitation"
+- extendedWaitUntil:
+    notVisible: "Notifications"
+    timeout: 10000
+- extendedWaitUntil:
+    visible: "Private fixture address"
+    timeout: 10000

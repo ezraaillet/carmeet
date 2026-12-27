@@ -1,6 +1,6 @@
 // components/NotificationsOverlay.tsx
 
-import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Image, Pressable, ScrollView, Text, View } from "react-native";
 
 import type {
   FriendRequest,
@@ -77,10 +77,10 @@ const NotificationsOverlay: React.FC<Props> = ({
 
   return (
     <View style={styles.notifOverlayBackdrop}>
-      <View style={styles.notifOverlayCard}>
+      <View style={[styles.notifOverlayCard, { minHeight: 0 }]}>
         <View style={styles.notifOverlayHeaderRow}>
           <Text style={styles.notifOverlayTitle}>Notifications</Text>
-          <Pressable onPress={onClose} hitSlop={8}>
+          <Pressable testID="close-notifications" accessibilityRole="button" accessibilityLabel="Close notifications" onPress={onClose} hitSlop={8}>
             <Text style={styles.notifOverlayClose}>x</Text>
           </Pressable>
         </View>
@@ -101,7 +101,11 @@ const NotificationsOverlay: React.FC<Props> = ({
             </Text>
           </View>
         ) : (
-          <View style={styles.notifList}>
+          <ScrollView
+            style={{ flex: 1, minHeight: 0 }}
+            contentContainerStyle={styles.notifList}
+            keyboardShouldPersistTaps="handled"
+          >
             {pendingRequests.map((req) => {
               const profile = req.requester_profile;
               const requesterName = getRequesterName(req);
@@ -147,6 +151,9 @@ const NotificationsOverlay: React.FC<Props> = ({
 
                   <View style={styles.notifButtonsRow}>
                     <Pressable
+                      testID={`accept-friend-${req.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Accept friend request from ${requesterName}`}
                       onPress={() => onRespond(req.id, "accepted")}
                       disabled={actionLoadingId === req.id}
                       style={[
@@ -162,6 +169,9 @@ const NotificationsOverlay: React.FC<Props> = ({
                     </Pressable>
 
                     <Pressable
+                      testID={`decline-friend-${req.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Decline friend request from ${requesterName}`}
                       onPress={() => onRespond(req.id, "rejected")}
                       disabled={actionLoadingId === req.id}
                       style={styles.notifDeclineBtn}
@@ -198,12 +208,18 @@ const NotificationsOverlay: React.FC<Props> = ({
                 </Pressable>
                 <View style={styles.notifButtonsRow}>
                   <Pressable
+                    testID={`accept-meet-${invitation.meet_id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Accept meet invitation ${invitation.title}`}
                     onPress={() => onRespondToMeet(invitation.meet_id, "accepted")}
                     style={styles.notifAcceptBtn}
                   >
                     <Text style={styles.notifAcceptText}>Accept</Text>
                   </Pressable>
                   <Pressable
+                    testID={`decline-meet-${invitation.meet_id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Decline meet invitation ${invitation.title}`}
                     onPress={() => onRespondToMeet(invitation.meet_id, "declined")}
                     style={styles.notifDeclineBtn}
                   >
@@ -212,7 +228,7 @@ const NotificationsOverlay: React.FC<Props> = ({
                 </View>
               </View>
             ))}
-          </View>
+          </ScrollView>
         )}
       </View>
     </View>

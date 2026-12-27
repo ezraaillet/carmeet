@@ -1,0 +1,13 @@
+appId: com.ezraaillet.cruizr
+name: Password recovery request entry
+---
+- launchApp:
+    clearState: true
+    permissions:
+      location: never
+      notifications: deny
+- tapOn:
+    id: "open-auth"
+- tapOn: "Forgot password"
+- assertVisible: "Reset password"
+- assertVisible: "Send reset link"

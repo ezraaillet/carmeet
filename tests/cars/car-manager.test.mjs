@@ -155,6 +155,7 @@ function fixture(options = {}) {
     '@/utils/profileReadiness': { ensureMinimalProfileExists: async uid => { calls.push({ operation: 'ensure', userId: uid }); return options.ensure ? options.ensure(uid) : { id: uid, username: 'ensured' }; } },
     '@/features/location/locationTracking': { getLocationTrackingMode: async () => 'while_using' },
     '@/features/notifications/pushNotifications': {}, '@/features/billing/billingService': {},
+    '@/features/support/supportLinks': { getSupportLinks: () => ({ supportUrl: null }) },
     '@/features/billing/premiumFeatures': { PREMIUM_FEATURES: [], PREMIUM_PRODUCTS: {} }, '@/features/billing/purchaseFlow': {},
   };
   const Screen = (options.screen ? screenModule : managerModule)(dependencies).default;

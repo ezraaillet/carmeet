@@ -1,6 +1,6 @@
 import { MapDataProvider, useMapData } from "@/components/MapDataProvider";
 import { UserAccountProvider, useUserAccount } from "@/components/UserAccountProvider";
-import { Animated, Easing, Pressable, Text, View, useWindowDimensions } from "react-native";
+import { Animated, AppState, Easing, Pressable, Text, View, useWindowDimensions } from "react-native";
 import * as Notifications from "expo-notifications";
 import { Tabs, router } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -11,10 +11,13 @@ import { colors } from "../styles/themes";
 import styles from "../styles/homestyles";
 import { supabase } from "../database/supabase";
 import { ensureProfileAndMembershipExists } from "@/utils/profileReadiness";
-import "@/features/location/locationTracking";
+import { syncLocationTrackingAccount } from "@/features/location/locationTracking";
 import {
   registerForPushNotifications,
+  syncPushNotificationAccount,
 } from "@/features/notifications/pushNotifications";
+
+const ROUTED_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type FriendRequestProfile = {
   id: string;
@@ -147,11 +150,24 @@ function RootLayoutInner() {
 
 
   const [readyEpoch, setReadyEpoch] = useState<number | null>(null);
-  const identityEpochRef = useRef(sessionEpoch);
+  const identityEpochRef = useRef<number | null>(sessionEpoch);
   identityEpochRef.current = sessionEpoch;
+  const syncedIdentity = useRef<{ userId: string | null; epoch: number } | null>(null);
+  // Fence existing async work immediately, but preserve persisted consent until auth hydrates.
+  if (authChecked && (syncedIdentity.current?.userId !== userId || syncedIdentity.current?.epoch !== sessionEpoch)) {
+    syncPushNotificationAccount(userId, String(sessionEpoch));
+    syncLocationTrackingAccount(userId, sessionEpoch);
+    syncedIdentity.current = { userId, epoch: sessionEpoch };
+  }
   const emailRef = useRef(authedEmail);
   emailRef.current = authedEmail;
-  const [isModerator, setIsModerator] = useState(false);
+  const [moderator, setModerator] = useState({ epoch: sessionEpoch, allowed: false });
+  const handledResponses = useRef(new Set<string>());
+
+  useEffect(() => {
+    identityEpochRef.current = sessionEpoch;
+    return () => { identityEpochRef.current = null; };
+  }, [sessionEpoch]);
 
   const [pendingRequests, setPendingRequests] = useState<FriendRequest[]>([]);
   const [meetInvitations, setMeetInvitations] = useState<MeetInvitationNotification[]>([]);
@@ -185,22 +201,30 @@ function RootLayoutInner() {
   useEffect(() => {
     let cancelled = false;
 
-    if (!userId) {
-      setIsModerator(false);
+    if (!authChecked || !userId) {
+      setModerator({ epoch: sessionEpoch, allowed: false });
       return () => {
         cancelled = true;
       };
     }
 
     void (async () => {
-      const { data, error } = await supabase.rpc("is_moderator");
-      if (!cancelled) setIsModerator(!error && data === true);
+      try {
+        const { data, error } = await supabase.rpc("is_moderator");
+        if (!cancelled && identityEpochRef.current === sessionEpoch) {
+          setModerator({ epoch: sessionEpoch, allowed: !error && data === true });
+        }
+      } catch {
+        if (!cancelled && identityEpochRef.current === sessionEpoch) {
+          setModerator({ epoch: sessionEpoch, allowed: false });
+        }
+      }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [userId]);
+  }, [authChecked, userId, sessionEpoch]);
 
   // Fetch pending requests list + count
   const fetchPendingRequests = useCallback(async () => {
@@ -216,77 +240,83 @@ function RootLayoutInner() {
     setNotifLoading(true);
     setNotifError(null);
 
-    const [{ data, error }, { data: invitationRows, error: invitationError }] =
-      await Promise.all([
-        supabase
-          .from("friend_requests")
-          .select("*")
-          .eq("to_user_id", userId)
-          .eq("status", "pending")
-          .order("created_at", { ascending: false }),
-        supabase
-          .from("notification_events")
-          .select("id, title, body, created_at, data")
-          .eq("recipient_user_id", userId)
-          .eq("notification_type", "meet_invitation")
-          .is("read_at", null)
-          .order("created_at", { ascending: false }),
-      ]);
+    try {
+      const [{ data, error }, { data: invitationRows, error: invitationError }] =
+        await Promise.all([
+          supabase
+            .from("friend_requests")
+            .select("*")
+            .eq("to_user_id", userId)
+            .eq("status", "pending")
+            .order("created_at", { ascending: false }),
+          supabase
+            .from("notification_events")
+            .select("id, title, body, created_at, data")
+            .eq("recipient_user_id", userId)
+            .eq("notification_type", "meet_invitation")
+            .is("read_at", null)
+            .order("created_at", { ascending: false }),
+        ]);
 
-    if (identityEpochRef.current !== epoch) return;
-    const invitationNotifications = invitationError
-      ? []
-      : (invitationRows ?? [])
-          .map((row: any) => ({
-            id: row.id,
-            title: row.title,
-            body: row.body,
-            created_at: row.created_at,
-            meet_id: row.data?.meet_id,
-          }))
-          .filter((row) => Boolean(row.meet_id)) as MeetInvitationNotification[];
-    setMeetInvitations(invitationNotifications);
+      if (identityEpochRef.current !== epoch) return;
+      const invitationNotifications = invitationError
+        ? []
+        : (invitationRows ?? [])
+            .map((row: any) => ({
+              id: row.id,
+              title: row.title,
+              body: row.body,
+              created_at: row.created_at,
+              meet_id: row.data?.meet_id,
+            }))
+            .filter((row) => Boolean(row.meet_id)) as MeetInvitationNotification[];
+      setMeetInvitations(invitationNotifications);
 
-    if (error) {
-      setNotifError(error.message);
-      setPendingRequests([]);
-      setPendingCount(invitationNotifications.length);
-    } else {
-      const list = (data ?? []) as FriendRequest[];
-      const requesterIds = Array.from(
-        new Set(list.map((request) => request.from_user_id).filter(Boolean)),
-      );
-      let profilesByRequesterId: Record<string, FriendRequestProfile> = {};
+      if (error) {
+        setNotifError(error.message);
+        setPendingRequests([]);
+        setPendingCount(invitationNotifications.length);
+      } else {
+        const list = (data ?? []) as FriendRequest[];
+        const requesterIds = Array.from(
+          new Set(list.map((request) => request.from_user_id).filter(Boolean)),
+        );
+        let profilesByRequesterId: Record<string, FriendRequestProfile> = {};
 
-      if (requesterIds.length > 0) {
-        const { data: profileRows, error: profileError } = await supabase
-          .from("profiles")
-          .select("id, username, display_name, photo_url")
-          .in("id", requesterIds);
+        if (requesterIds.length > 0) {
+          const { data: profileRows, error: profileError } = await supabase
+            .from("profiles")
+            .select("id, username, display_name, photo_url")
+            .in("id", requesterIds);
 
-        if (identityEpochRef.current !== epoch) return;
-        if (profileError) {
-          setNotifError(profileError.message);
-        } else {
-          profilesByRequesterId = ((profileRows ?? []) as FriendRequestProfile[]).reduce<
-            Record<string, FriendRequestProfile>
-          >((acc, profile) => {
-            acc[profile.id] = profile;
-            return acc;
-          }, {});
+          if (identityEpochRef.current !== epoch) return;
+          if (profileError) {
+            setNotifError(profileError.message);
+          } else {
+            profilesByRequesterId = ((profileRows ?? []) as FriendRequestProfile[]).reduce<
+              Record<string, FriendRequestProfile>
+            >((acc, profile) => {
+              acc[profile.id] = profile;
+              return acc;
+            }, {});
+          }
         }
+
+        const enrichedList = list.map((request) => ({
+          ...request,
+          requester_profile: profilesByRequesterId[request.from_user_id] ?? null,
+        }));
+
+        setPendingRequests(enrichedList);
+        setPendingCount(enrichedList.length + invitationNotifications.length);
       }
-
-      const enrichedList = list.map((request) => ({
-        ...request,
-        requester_profile: profilesByRequesterId[request.from_user_id] ?? null,
-      }));
-
-      setPendingRequests(enrichedList);
-      setPendingCount(enrichedList.length + invitationNotifications.length);
+    } catch (error: any) {
+      if (identityEpochRef.current === epoch) {
+        setNotifError(error?.message ?? "Unable to load notifications.");
+      }
+    } finally {
+      if (identityEpochRef.current === epoch) setNotifLoading(false);
     }
-
-    setNotifLoading(false);
   }, [userId, sessionEpoch]);
 
   async function respondToMeetInvitation(
@@ -295,52 +325,91 @@ function RootLayoutInner() {
   ) {
     const epoch = sessionEpoch;
     if (!userId || identityEpochRef.current !== epoch) return;
-    const { error } = await supabase.rpc("respond_meet_invitation", {
-      p_meet_id: meetId,
-      p_status: status,
-    });
-    if (identityEpochRef.current !== epoch) return;
-    if (error) {
-      setNotifError(error.message);
-      return;
-    }
-    setMeetInvitations((current) => current.filter((item) => item.meet_id !== meetId));
-    setPendingCount((count) => Math.max(0, count - 1));
-    if (status === "accepted") {
-      setNotifOpen(false);
-      router.navigate({ pathname: "/map", params: { focusMeetId: meetId } });
+    try {
+      const { error } = await supabase.rpc("respond_meet_invitation", {
+        p_meet_id: meetId,
+        p_status: status,
+      });
+      if (identityEpochRef.current !== epoch) return;
+      if (error) {
+        setNotifError(error.message);
+        return;
+      }
+      setMeetInvitations((current) => current.filter((item) => item.meet_id !== meetId));
+      setPendingCount((count) => Math.max(0, count - 1));
+      if (status === "accepted") {
+        setNotifOpen(false);
+        router.navigate({ pathname: "/map", params: { focusMeetId: meetId } });
+      }
+    } catch (error: any) {
+      if (identityEpochRef.current === epoch) setNotifError(error?.message ?? "Unable to respond to invitation.");
     }
   }
 
   useEffect(() => {
-    if (!userId) return;
+    if (!authChecked || !userId) return;
+    let cancelled = false;
+    let inFlight = false;
+    let retry = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let previousState = AppState.currentState;
+    const current = () => !cancelled && identityEpochRef.current === sessionEpoch;
+    const delays = [1000, 3000, 10000];
 
-    void registerForPushNotifications(userId).catch((error: any) => {
-      console.warn(
-        "Push notification registration failed:",
-        error?.message ?? error,
-      );
+    async function register() {
+      if (!current() || inFlight) return;
+      inFlight = true;
+      try {
+        await registerForPushNotifications(userId!);
+      } catch (error: any) {
+        if (current()) {
+          console.warn("Push notification registration failed:", error?.message ?? error);
+          if (retry < delays.length) timer = setTimeout(() => { void register(); }, delays[retry++]);
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    void register();
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && previousState !== "active" && current()) {
+        clearTimeout(timer);
+        retry = 0;
+        void register();
+      }
+      previousState = state;
     });
-  }, [userId]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      subscription.remove();
+    };
+  }, [authChecked, userId, sessionEpoch]);
 
   useEffect(() => {
-    const responseSubscription =
-      Notifications.addNotificationResponseReceivedListener((response) => {
-        if (identityEpochRef.current !== sessionEpoch) return;
-        const data = response.notification.request.content.data as {
-          meet_id?: string;
-          user_id?: string;
-          appeal?: boolean;
-        };
+    if (!authChecked) return;
+    let cancelled = false;
+    function handleResponse(response: Notifications.NotificationResponse) {
+      if (cancelled || identityEpochRef.current !== sessionEpoch) return;
+      const { identifier, content } = response.notification.request;
+      if (handledResponses.current.has(identifier)) return;
+      handledResponses.current.add(identifier);
+      try {
+        const data = content.data;
+        // Legacy payloads without an explicit recipient intentionally fail closed.
+        if (!userId || !data || data.recipient_user_id !== userId) return;
 
-        if (data.appeal) {
+        if (data.appeal === true) {
           router.push("/appeal");
-        } else if (data.meet_id) {
+        } else if (data.meet_id !== undefined) {
+          if (typeof data.meet_id !== "string" || !ROUTED_UUID.test(data.meet_id)) return;
           router.navigate({
             pathname: "/map",
             params: { focusMeetId: data.meet_id },
           });
-        } else if (data.user_id) {
+        } else if (data.user_id !== undefined) {
+          if (typeof data.user_id !== "string" || !ROUTED_UUID.test(data.user_id)) return;
           router.navigate({
             pathname: "/map",
             params: { focusUserId: data.user_id },
@@ -349,10 +418,24 @@ function RootLayoutInner() {
           setNotifOpen(true);
           void fetchPendingRequests();
         }
-      });
+      } finally {
+        void Notifications.clearLastNotificationResponseAsync().catch((error) => {
+          console.warn("Unable to clear notification response:", error);
+        });
+      }
+    }
+    const responseSubscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
+    void Notifications.getLastNotificationResponseAsync().then((response) => {
+      if (response) handleResponse(response);
+    }).catch((error) => {
+      console.warn("Unable to read notification response:", error);
+    });
 
-    return () => responseSubscription.remove();
-  }, [fetchPendingRequests, sessionEpoch]);
+    return () => {
+      cancelled = true;
+      responseSubscription.remove();
+    };
+  }, [authChecked, userId, fetchPendingRequests, sessionEpoch]);
 
   // Only an identity transition restarts startup. GPS/marker layout belongs to MapScreen.
   useEffect(() => {
@@ -404,7 +487,7 @@ function RootLayoutInner() {
         (payload) => {
           const row = payload.new as FriendRequest;
           if (row.to_user_id !== userId) return;
-          fetchPendingRequests();
+          void fetchPendingRequests();
         }
       )
       .subscribe();
@@ -442,7 +525,7 @@ function RootLayoutInner() {
   function openNotifications() {
     if (!userId || identityEpochRef.current !== sessionEpoch) return;
     setNotifOpen(true);
-    fetchPendingRequests();
+    void fetchPendingRequests();
   }
 
   function keepSignedOutUserOnMap() {
@@ -455,6 +538,7 @@ function RootLayoutInner() {
   }
 
   function openRequesterProfile(requesterId: string) {
+    if (!userId || identityEpochRef.current !== sessionEpoch) return;
     setNotifOpen(false);
     setNotifError(null);
     router.navigate({
@@ -494,6 +578,8 @@ function RootLayoutInner() {
       // Refresh map caches so accepted friend appears immediately
       // @ts-ignore
       await refresh(userId);
+    } catch (error: any) {
+      if (identityEpochRef.current === epoch) setNotifError(error?.message ?? "Unable to respond to request.");
     } finally {
       if (identityEpochRef.current === epoch) setActionLoadingId(null);
     }
@@ -510,7 +596,7 @@ function RootLayoutInner() {
         <Text style={styles.headerTitle}>Cruizr</Text>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-          {isModerator && (
+          {authChecked && moderator.epoch === sessionEpoch && moderator.allowed && (
             <Pressable
               onPress={() => router.push("/admin")}
               style={styles.notifButton}
@@ -527,6 +613,9 @@ function RootLayoutInner() {
           )}
           {authedEmail && (
             <Pressable
+              testID="open-notifications"
+              accessibilityRole="button"
+              accessibilityLabel="Open notifications"
               onPress={openNotifications}
               style={styles.notifButton}
               hitSlop={8}

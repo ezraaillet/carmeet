@@ -22,7 +22,8 @@ function nodes(tree, type) {
 async function fixture({ ensure = async () => {}, refresh = async () => {} } = {}) {
   const hooks = [], effects = [], calls = [], timers = new Map();
   let index = 0, dirty = true, tree, mounted = true, clock = 0;
-  const api = { ensure, refresh, reply: () => ({ data: [], error: null }) };
+  const api = { ensure, refresh, reply: () => ({ data: [], error: null }),
+    rpc: async () => ({ data: false, error: null }) };
   const refreshMap = (...args) => { calls.push(['refresh', ...args]); return api.refresh(...args); };
   let map = { authHydrated: true, sessionEpoch: 1, myUserId: 'A', myEmail: 'A@example.test',
     myMarkerReady: false, refresh: refreshMap };
@@ -60,24 +61,27 @@ async function fixture({ ensure = async () => {}, refresh = async () => {} } = {
   runtime.jsxs = runtime.jsx;
   const deps = {
     react, 'react/jsx-runtime': runtime,
-    'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', Animated: {}, Easing: {} },
+    'react-native': { View: 'View', Text: 'Text', Pressable: 'Pressable', Animated: {}, Easing: {},
+      AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
     '@/components/MapDataProvider': { useMapData: () => map, MapDataProvider: 'MapDataProvider' },
     '@/components/UserAccountProvider': { useUserAccount: () => ({ hydrated: true }), UserAccountProvider: 'UserAccountProvider' },
     '@expo/vector-icons': { Ionicons: 'Ionicons', MaterialCommunityIcons: 'MaterialCommunityIcons' },
     'expo-router': { Tabs: Object.assign(() => {}, { Screen: 'Tabs.Screen' }), router: {} },
     'expo-notifications': {
       addNotificationResponseReceivedListener: () => ({ remove() {} }),
+      getLastNotificationResponseAsync: async () => null,
+      clearLastNotificationResponseAsync: async () => {},
     },
     '../components/NotificationsOverlay': { default: 'NotificationsOverlay', __esModule: true },
     '../styles/themes': { colors: {} }, '../styles/homestyles': { default: {}, __esModule: true },
-    '@/features/location/locationTracking': {},
-    '@/features/notifications/pushNotifications': { registerForPushNotifications: async () => {} },
+    '@/features/location/locationTracking': { syncLocationTrackingAccount() {} },
+    '@/features/notifications/pushNotifications': { registerForPushNotifications: async () => {}, syncPushNotificationAccount() {} },
     '@/utils/profileReadiness': { ensureProfileAndMembershipExists: (...args) => {
       calls.push(['ensure', ...args]); return api.ensure(...args);
     } },
     '../database/supabase': { supabase: {
       auth: new Proxy({}, { get() { assert.fail('Root must use provider auth, not install a second auth source'); } }),
-      rpc: async () => ({ data: false, error: null }),
+      rpc: (...args) => api.rpc(...args),
       from(table) {
         const query = { table, filters: [] };
         const builder = {};
@@ -216,5 +220,23 @@ test('switching epochs hides an open A inbox before effects and clears it while 
   assert.deepEqual(f.inbox.pendingRequests, []);
   assert.deepEqual(f.inbox.meetInvitations, []);
   heldBootstrap.resolve(); await f.drain();
+  f.unmount();
+});
+
+test('moderator header is hidden on the identity render and rechecked for same-user epochs', async () => {
+  const f = await fixture();
+  await f.drain();
+  f.api.rpc = async () => ({ data: true, error: null });
+  f.session({ sessionEpoch: 2 }); await f.drain();
+  const moderationButtons = tree => nodes(tree, 'Pressable').filter(node => node.props.accessibilityLabel === 'Open moderation queue');
+  assert.equal(moderationButtons(f.render()).length, 1);
+  const pending = deferred();
+  f.api.rpc = () => pending.promise;
+  const beforeEffects = f.session({ sessionEpoch: 3, myUserId: 'B' }, { flushEffects: false });
+  assert.equal(moderationButtons(beforeEffects).length, 0, 'A moderator access cannot flash on B');
+  f.render();
+  f.session({ sessionEpoch: 4, myUserId: 'A' });
+  pending.resolve({ data: true, error: null }); await f.drain();
+  assert.equal(moderationButtons(f.render()).length, 1);
   f.unmount();
 });

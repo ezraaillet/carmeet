@@ -54,8 +54,15 @@
       [
         "expo-location",
         {
-          "locationWhenInUsePermission": "Cruizr needs your location to show you on the map.",
-          "locationAlwaysAndWhenInUsePermission": "Cruizr uses your location to keep your friends updated when you choose Always tracking."
+          "locationWhenInUsePermission": "Cruizr uses your precise location for the map. Personal sharing starts off by default for new profiles; choose who can see it in Privacy settings. Shared positions may be last-known rather than live.",
+          "locationAlwaysAndWhenInUsePermission": "If you choose Always tracking, Cruizr updates your precise location while the app is in the background. Tracking consent is limited to your signed-in session; choose Always again after signing out or changing accounts. Sharing follows your visibility controls and may show a last-known position. New profiles start with sharing off; you can change tracking and visibility in Privacy settings."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Cruizr accesses photos you choose for your profile, cars, and meet covers.",
+          "microphonePermission": false
         }
       ],
       "expo-web-browser",

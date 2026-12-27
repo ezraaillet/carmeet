@@ -14,7 +14,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { colors } from "@/styles/themes";
@@ -44,6 +44,7 @@ type EditableMeet = {
   is_public: boolean;
   max_attendees: number | null;
   status: "upcoming" | "cancelled" | "completed";
+  moderation_removed?: boolean;
 };
 function localDateKey(date: Date) {
   const year = date.getFullYear();
@@ -160,8 +161,26 @@ function formatTimeOption(value: string) {
 export default function EditMeetScreen() {
   const params = useLocalSearchParams<{ meetId?: string | string[] }>();
   const meetId = Array.isArray(params.meetId) ? params.meetId[0] : params.meetId;
-  const { myUserId, refreshMeets } = useMapData();
+  const { myUserId, sessionEpoch, refreshMeets } = useMapData();
   const effectiveUserId = myUserId;
+  const identity = useMemo(() => ({ myUserId, sessionEpoch, meetId }), [myUserId, sessionEpoch, meetId]);
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  const mountedRef = useRef(true);
+  const saveRef = useRef<{ identity: typeof identity; busy: boolean; committed: MeetCoordinates & { id: string } | null }>({ identity, busy: false, committed: null });
+  const [loadedIdentity, setLoadedIdentity] = useState<typeof identity | null>(null);
+  const [committed, setCommitted] = useState(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useEffect(() => {
+    saveRef.current = { identity, busy: false, committed: null };
+    setSaving(false);
+    setCommitted(false);
+    setLocating(false);
+    setCoverUploading(false);
+  }, [identity]);
 
   const [loadingMeet, setLoadingMeet] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -209,7 +228,7 @@ export default function EditMeetScreen() {
         if (active && !data.user) {
           router.replace("/auth?redirectTo=/map");
         }
-      })();
+      })().catch(() => {});
 
       return () => {
         active = false;
@@ -219,9 +238,12 @@ export default function EditMeetScreen() {
 
   useEffect(() => {
     let cancelled = false;
+    const current = () => !cancelled && mountedRef.current && identityRef.current === identity;
 
     async function loadMeet() {
-      if (!meetId) {
+      setTitle("");
+      setLoadedIdentity(null);
+      if (!meetId || !myUserId) {
         setError("Meet not found.");
         setLoadingMeet(false);
         return;
@@ -233,12 +255,12 @@ export default function EditMeetScreen() {
       const { data, error: loadErr } = await supabase
         .from("meets")
         .select(
-          "id, title, description, cover_image_url, location_name, address, latitude, longitude, start_time, end_time, created_by, is_public, max_attendees, status",
+          "id, title, description, cover_image_url, location_name, address, latitude, longitude, start_time, end_time, created_by, is_public, max_attendees, status, moderation_removed",
         )
         .eq("id", meetId)
         .maybeSingle<EditableMeet>();
 
-      if (cancelled) return;
+      if (!current()) return;
 
       if (loadErr || !data) {
         setError(loadErr?.message ?? "Meet not found.");
@@ -246,8 +268,8 @@ export default function EditMeetScreen() {
         return;
       }
 
-      if (myUserId && data.created_by !== myUserId) {
-        setError("Only the host can edit this meet.");
+      if (data.created_by !== myUserId || data.moderation_removed) {
+        setError(data.moderation_removed ? "This meet was removed by moderation and cannot be edited." : "Only the host can edit this meet.");
         setLoadingMeet(false);
         return;
       }
@@ -270,23 +292,30 @@ export default function EditMeetScreen() {
       setMaxAttendees(data.max_attendees ? String(data.max_attendees) : "");
       setIsPublic(Boolean(data.is_public));
       setStatus(data.status ?? "upcoming");
+      setLoadedIdentity(identity);
       setLoadingMeet(false);
     }
 
-    void loadMeet();
+    void loadMeet().catch((failure) => {
+      if (!current()) return;
+      setError(failure?.message ?? "Could not load meet.");
+      setLoadingMeet(false);
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [meetId, myUserId]);
+  }, [meetId, myUserId, identity]);
   const canSubmit = useMemo(() => {
     return (
-      Boolean(title.trim()) &&
+      loadedIdentity === identity &&
+      (committed || (Boolean(title.trim()) &&
       Boolean(locationName.trim()) &&
       (Boolean(address.trim()) || Boolean(coordinates)) &&
       Boolean(selectedDate) &&
-      Boolean(startTime.trim()) &&
+      Boolean(startTime.trim()))) &&
       !saving &&
+      !locating &&
       !coverUploading
     );
   }, [
@@ -298,14 +327,20 @@ export default function EditMeetScreen() {
     selectedDate,
     startTime,
     title,
+    committed,
+    identity,
+    loadedIdentity,
+    locating,
   ]);
 
   async function uploadMeetCoverImage(
     asset: ImagePicker.ImagePickerAsset,
     userId: string,
+    current: () => boolean,
   ) {
     const response = await fetch(asset.uri);
     const arrayBuffer = await response.arrayBuffer();
+    if (!current()) throw new Error("Your account changed. Please try again.");
     const uriParts = asset.uri.split(".");
     const ext = uriParts.length > 1 ? uriParts.pop() || "jpg" : "jpg";
     const path = `${userId}/meets/${Date.now()}.${ext}`;
@@ -324,9 +359,11 @@ export default function EditMeetScreen() {
   }
 
   async function pickMeetCoverImage() {
-    if (!effectiveUserId || coverUploading) return;
+    const current = () => mountedRef.current && identityRef.current === identity;
+    if (!current() || !effectiveUserId || coverUploading || saving || committed) return;
 
     const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!current()) return;
     if (!permission.granted) {
       Alert.alert(
         "Photo access needed",
@@ -342,25 +379,30 @@ export default function EditMeetScreen() {
       quality: 0.85,
     });
 
-    if (result.canceled || !result.assets[0]) return;
+    if (!current() || result.canceled || !result.assets[0]) return;
 
     setCoverUploading(true);
     try {
       const uploadedUrl = await uploadMeetCoverImage(
         result.assets[0],
         effectiveUserId,
+        current,
       );
+      if (!current()) return;
       setCoverImageUrl(uploadedUrl);
     } catch (e: any) {
-      Alert.alert("Could not upload cover", e?.message ?? "Try again.");
+      if (current()) Alert.alert("Could not upload cover", e?.message ?? "Try again.");
     } finally {
-      setCoverUploading(false);
+      if (current()) setCoverUploading(false);
     }
   }
   async function useCurrentLocation() {
+    const current = () => mountedRef.current && identityRef.current === identity;
+    if (!current() || saving || committed || locating) return;
     setLocating(true);
     try {
       const perm = await Location.requestForegroundPermissionsAsync();
+      if (!current()) return;
       if (perm.status !== "granted") {
         Alert.alert(
           "Location needed",
@@ -372,6 +414,7 @@ export default function EditMeetScreen() {
       const pos = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.Balanced,
       });
+      if (!current()) return;
 
       setCoordinates({
         latitude: pos.coords.latitude,
@@ -379,9 +422,9 @@ export default function EditMeetScreen() {
       });
       if (!locationName.trim()) setLocationName("Current location");
     } catch (e: any) {
-      Alert.alert("Could not get location", e?.message ?? "Try again.");
+      if (current()) Alert.alert("Could not get location", e?.message ?? "Try again.");
     } finally {
-      setLocating(false);
+      if (current()) setLocating(false);
     }
   }
 
@@ -407,114 +450,113 @@ export default function EditMeetScreen() {
   }`;
 
   async function saveMeet() {
-    if (!effectiveUserId || !meetId) return;
-
-    setError(null);
-
-    const parsedStart = combineDateAndTime(selectedDate, startTime);
-    const parsedEnd = endTime
-      ? combineDateAndTime(selectedDate, endTime)
-      : null;
-    const parsedMax = maxAttendees.trim()
-      ? Number.parseInt(maxAttendees.trim(), 10)
-      : null;
-
-    if (!title.trim() || !locationName.trim()) {
-      setError("Title and location name are required.");
-      return;
-    }
-
-    if (!address.trim() && !coordinates) {
-      setError("Address is required unless you use current location.");
-      return;
-    }
-
-    if (!parsedStart) {
-      setError("Choose a valid date and start time.");
-      return;
-    }
-
-    if (endTime && !parsedEnd) {
-      setError("Choose a valid end time.");
-      return;
-    }
-
-    if (
-      parsedEnd &&
-      new Date(parsedEnd).getTime() <= new Date(parsedStart).getTime()
-    ) {
-      setError("End time must be after the start time.");
-      return;
-    }
-
-    if (parsedMax !== null && (!Number.isFinite(parsedMax) || parsedMax <= 0)) {
-      setError("Max attendees must be a positive number.");
-      return;
-    }
-
+    const operation = saveRef.current;
+    const current = () => mountedRef.current && identityRef.current === identity && saveRef.current === operation;
+    if (!current() || operation.identity !== identity || operation.busy || !effectiveUserId || !meetId ||
+        loadedIdentity !== identity || coverUploading || locating) return;
+    operation.busy = true;
+    let navigated = false;
     setSaving(true);
+    setError(null);
+    try {
+      if (!operation.committed) {
+        const parsedStart = combineDateAndTime(selectedDate, startTime);
+        const parsedEnd = endTime ? combineDateAndTime(selectedDate, endTime) : null;
+        const parsedMax = maxAttendees.trim() ? Number(maxAttendees.trim()) : null;
 
-    let resolvedCoordinates = coordinates;
-    if (!resolvedCoordinates) {
-      const geocodeQuery = [address.trim(), locationName.trim()]
-        .filter(Boolean)
-        .join(" ");
-      const geocodeResults = await Location.geocodeAsync(geocodeQuery);
-      const firstResult = geocodeResults[0];
+        if (!title.trim() || !locationName.trim()) {
+          throw new Error("Title and location name are required.");
+        }
+        if (!address.trim() && !coordinates) {
+          throw new Error("Address is required unless you use current location.");
+        }
+        if (!parsedStart) throw new Error("Choose a valid date and start time.");
+        if (endTime && !parsedEnd) throw new Error("Choose a valid end time.");
+        if (parsedEnd && new Date(parsedEnd).getTime() <= new Date(parsedStart).getTime()) {
+          throw new Error("End time must be after the start time.");
+        }
+        if (parsedMax !== null && (!Number.isSafeInteger(parsedMax) || parsedMax <= 0)) {
+          throw new Error("Max attendees must be a positive whole number.");
+        }
 
-      if (!firstResult) {
-        setError("Could not find that address. Try a more specific address.");
-        setSaving(false);
-        return;
+        let resolvedCoordinates = coordinates;
+        if (!resolvedCoordinates) {
+          const geocodeQuery = [address.trim(), locationName.trim()].filter(Boolean).join(" ");
+          const geocodeResults = await Location.geocodeAsync(geocodeQuery);
+          if (!current()) return;
+          const firstResult = geocodeResults[0];
+          if (!firstResult) {
+            throw new Error("Could not find that address. Try a more specific address.");
+          }
+          resolvedCoordinates = { latitude: firstResult.latitude, longitude: firstResult.longitude };
+          setCoordinates(resolvedCoordinates);
+        }
+        if (!Number.isFinite(resolvedCoordinates.latitude) || !Number.isFinite(resolvedCoordinates.longitude)) {
+          throw new Error("Choose a valid location.");
+        }
+        const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+        if (!current()) return;
+        const session = sessionData.session;
+        if (sessionError) throw sessionError;
+        if (!session?.access_token || session.user.id !== effectiveUserId) {
+          throw new Error("Your account changed. Please try again.");
+        }
+
+        const { data, error: updateErr } = await supabase.from("meets")
+          .update({
+            title: title.trim(),
+            description: description.trim() || null,
+            cover_image_url: coverImageUrl,
+            location_name: locationName.trim(),
+            address: address.trim() || null,
+            latitude: resolvedCoordinates.latitude,
+            longitude: resolvedCoordinates.longitude,
+            start_time: parsedStart,
+            end_time: parsedEnd,
+            is_public: isPublic,
+            max_attendees: parsedMax,
+            status,
+          })
+          .eq("id", meetId)
+          .eq("created_by", effectiveUserId)
+          .eq("moderation_removed", false)
+          .select("id, latitude, longitude")
+          .setHeader("Authorization", `Bearer ${session.access_token}`)
+          .single<{ id: string; latitude: number; longitude: number }>();
+
+        if (!current()) return;
+        if (updateErr || !data) {
+          throw updateErr ?? new Error("Could not update meet. It may have been removed or is no longer editable.");
+        }
+        operation.committed = data;
+        setCommitted(true);
       }
-
-      resolvedCoordinates = {
-        latitude: firstResult.latitude,
-        longitude: firstResult.longitude,
-      };
-      setCoordinates(resolvedCoordinates);
+      await refreshMeets(effectiveUserId);
+      if (!current()) return;
+      const { data: completion, error: completionError } = await supabase.auth.getSession();
+      if (!current()) return;
+      if (completionError || completion.session?.user.id !== effectiveUserId) {
+        throw new Error("Your account changed. Please try again.");
+      }
+      const data = operation.committed!;
+      router.replace({
+        pathname: "/map",
+        params: { focusMeetId: data.id, latitude: String(data.latitude), longitude: String(data.longitude) },
+      });
+      // Keep the synchronous lock after navigation until this screen unmounts.
+      navigated = true;
+    } catch (failure: any) {
+      if (current()) setError(operation.committed
+        ? "Your meet was saved. Tap Open saved meet to retry refreshing and opening it."
+        : failure?.message ?? "Could not save meet. Please try again.");
+    } finally {
+      if (current() && !navigated) {
+        operation.busy = false;
+        setSaving(false);
+      }
     }
-
-    const { data, error: updateErr } = await supabase
-      .from("meets")
-      .update({
-        title: title.trim(),
-        description: description.trim() || null,
-        cover_image_url: coverImageUrl,
-        location_name: locationName.trim(),
-        address: address.trim() || null,
-        latitude: resolvedCoordinates.latitude,
-        longitude: resolvedCoordinates.longitude,
-        start_time: parsedStart,
-        end_time: parsedEnd,
-        is_public: isPublic,
-        max_attendees: parsedMax,
-        status,
-      })
-      .eq("id", meetId)
-      .eq("created_by", effectiveUserId)
-      .select("id, latitude, longitude")
-      .single<{ id: string; latitude: number; longitude: number }>();
-
-    if (updateErr || !data) {
-      setError(updateErr?.message ?? "Could not update meet.");
-      setSaving(false);
-      return;
-    }
-
-    await refreshMeets(effectiveUserId);
-    setSaving(false);
-
-    router.replace({
-      pathname: "/map",
-      params: {
-        focusMeetId: data.id,
-        latitude: String(data.latitude),
-        longitude: String(data.longitude),
-      },
-    });
   }
-  if (!effectiveUserId || loadingMeet) {
+  if (!effectiveUserId || loadingMeet || (loadedIdentity !== identity && !error)) {
     return (
       <View style={styles.createPlaceholderContainer}>
         <ActivityIndicator />
@@ -550,6 +592,7 @@ export default function EditMeetScreen() {
         <View style={styles.createFormCard}>
           <Text style={styles.createMeetFieldLabel}>Meet title</Text>
           <TextInput
+            editable={!saving && !committed}
             value={title}
             onChangeText={setTitle}
             placeholder="Cars and Coffee Lafayette"
@@ -559,6 +602,7 @@ export default function EditMeetScreen() {
 
           <Text style={styles.createMeetFieldLabel}>Location name</Text>
           <TextInput
+            editable={!saving && !committed}
             value={locationName}
             onChangeText={setLocationName}
             placeholder="Night Shift Garage"
@@ -568,6 +612,7 @@ export default function EditMeetScreen() {
 
           <Text style={styles.createMeetFieldLabel}>Address</Text>
           <TextInput
+            editable={!saving && !committed}
             value={address}
             onChangeText={(value) => {
               setAddress(value);
@@ -580,7 +625,7 @@ export default function EditMeetScreen() {
 
           <Pressable
             onPress={useCurrentLocation}
-            disabled={locating}
+            disabled={locating || saving || committed}
             style={[styles.createSecondaryAction, locating && { opacity: 0.7 }]}
           >
             {locating ? (
@@ -607,7 +652,7 @@ export default function EditMeetScreen() {
           <Text style={styles.createMeetFieldLabel}>Cover photo</Text>
           <Pressable
             onPress={pickMeetCoverImage}
-            disabled={coverUploading}
+            disabled={coverUploading || saving || committed}
             style={[
               styles.createCoverPicker,
               coverImageUrl && styles.createCoverPickerFilled,
@@ -648,7 +693,7 @@ export default function EditMeetScreen() {
           {coverImageUrl ? (
             <Pressable
               onPress={() => setCoverImageUrl(null)}
-              disabled={coverUploading}
+              disabled={coverUploading || saving || committed}
               style={styles.createCoverRemoveButton}
             >
               <Text style={styles.createCoverRemoveText}>
@@ -658,6 +703,7 @@ export default function EditMeetScreen() {
           ) : null}
 
           <Pressable
+            disabled={saving || committed}
             onPress={() => setIsDateTimePickerOpen(true)}
             style={styles.createDateTimeTrigger}
           >
@@ -685,6 +731,7 @@ export default function EditMeetScreen() {
 
           <Text style={styles.createMeetFieldLabel}>Description</Text>
           <TextInput
+            editable={!saving && !committed}
             value={description}
             onChangeText={setDescription}
             placeholder="Bring the daily, the project, or whatever is running."
@@ -697,6 +744,7 @@ export default function EditMeetScreen() {
             <View style={styles.createTwoColumnField}>
               <Text style={styles.createMeetFieldLabel}>Max attendees</Text>
               <TextInput
+                editable={!saving && !committed}
                 value={maxAttendees}
                 onChangeText={setMaxAttendees}
                 placeholder="Optional"
@@ -708,6 +756,7 @@ export default function EditMeetScreen() {
             <View style={styles.createTwoColumnField}>
               <Text style={styles.createMeetFieldLabel}>Visibility</Text>
               <Pressable
+                disabled={saving || committed}
                 onPress={() => setIsPublic((prev) => !prev)}
                 style={[
                   styles.createVisibilityToggle,
@@ -737,8 +786,9 @@ export default function EditMeetScreen() {
               (nextStatus) => {
                 const selected = status === nextStatus;
                 return (
-                  <Pressable
-                    key={nextStatus}
+                    <Pressable
+                      disabled={saving || committed}
+                      key={nextStatus}
                     onPress={() => setStatus(nextStatus)}
                     style={[
                       styles.createDateQuickButton,
@@ -763,13 +813,16 @@ export default function EditMeetScreen() {
 
           <Pressable
             onPress={saveMeet}
+            accessibilityRole="button"
+            accessibilityLabel={committed ? "Open saved meet" : "Save Meet"}
+            accessibilityState={{ disabled: !canSubmit, busy: saving }}
             disabled={!canSubmit}
             style={[styles.createSubmitButton, !canSubmit && { opacity: 0.55 }]}
           >
             {saving ? (
               <ActivityIndicator color="#fff" />
             ) : (
-              <Text style={styles.createSubmitButtonText}>Save Meet</Text>
+              <Text style={styles.createSubmitButtonText}>{committed ? "Open saved meet" : "Save Meet"}</Text>
             )}
           </Pressable>
         </View>

@@ -1,0 +1,19 @@
+appId: com.ezraaillet.cruizr
+name: Friend request inbox
+env:
+  E2E_EMAIL: ${E2E_FREE_EMAIL}
+  E2E_PASSWORD: ${E2E_FREE_PASSWORD}
+---
+- launchApp:
+    clearState: true
+    permissions:
+      location: inuse
+      notifications: deny
+- runFlow: ../helpers/login.yaml
+- tapOn:
+    id: "open-notifications"
+- assertVisible: ".*E2E Host.*"
+- tapOn: "Accept friend request from E2E Host"
+- extendedWaitUntil:
+    notVisible: ".*E2E Host.*"
+    timeout: 10000

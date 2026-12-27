@@ -1,0 +1,19 @@
+appId: com.ezraaillet.cruizr
+---
+- tapOn:
+    id: "open-auth"
+- assertVisible: "Sign in"
+- tapOn:
+    id: "auth-email"
+- inputText: ${E2E_EMAIL}
+- tapOn:
+    id: "auth-password"
+- inputText: ${E2E_PASSWORD}
+- tapOn:
+    id: "auth-submit"
+- extendedWaitUntil:
+    visible:
+      id: "open-notifications"
+    timeout: 20000
+- assertNotVisible:
+    id: "auth-submit"

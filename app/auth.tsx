@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import { useIsFocused } from "@react-navigation/native";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -13,14 +15,14 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useMapData } from "@/components/MapDataProvider";
 import { supabase } from "@/database/supabase";
 import styles from "@/styles/homestyles";
-import { ensureProfileAndMembershipExists } from "@/utils/profileReadiness";
+import { ensureProfileAndMembershipExists, hasMapProfileData } from "@/utils/profileReadiness";
 
 type AuthMode = "sign-in" | "sign-up";
 
 const ALLOWED_RETURN_PATHS = new Set(["/map", "/profile", "/create"]);
 
 function getReturnPath(value: string | string[] | undefined) {
-  const raw = Array.isArray(value) ? value[0] : value;
+  const raw = typeof value === "string" ? value : undefined;
   return raw && ALLOWED_RETURN_PATHS.has(raw) ? raw : "/map";
 }
 
@@ -34,17 +36,57 @@ export default function AuthScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const operation = useRef(0);
+  const busy = useRef(false);
+  const expectedToken = useRef<string | null>(null);
+  const focused = useIsFocused();
+  const active = useRef(focused);
+  active.current = focused;
 
-  const returnPath = useMemo(() => getReturnPath(params.redirectTo), [params.redirectTo]);
+  const returnPath = getReturnPath(params.redirectTo);
   const isSignUp = mode === "sign-up";
 
-  async function finishAuth(userId: string, userEmail?: string | null) {
-    await ensureProfileAndMembershipExists(userId, userEmail);
-    await refresh(userId);
-    router.replace(returnPath as any);
+  useEffect(() => {
+    if (!focused) {
+      operation.current++;
+      expectedToken.current = null;
+      busy.current = false;
+      setLoading(false);
+    }
+  }, [focused]);
+
+  useEffect(() => {
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event !== "INITIAL_SESSION" && expectedToken.current && session?.access_token !== expectedToken.current) {
+        operation.current++;
+        expectedToken.current = null;
+        busy.current = false;
+        setLoading(false);
+        setError("Your session changed. Sign in again to continue.");
+      }
+    });
+    return () => { operation.current = -1; data.subscription.unsubscribe(); };
+  }, []);
+
+  async function finishAuth(session: Session, ticket: number) {
+    expectedToken.current = session.access_token;
+    async function current() {
+      const result = await supabase.auth.getSession();
+      return active.current && ticket === operation.current && !result.error &&
+        result.data.session?.access_token === session.access_token && result.data.session.user.id === session.user.id;
+    }
+    if (!await current()) return;
+    const { profile } = await ensureProfileAndMembershipExists(session.user.id);
+    if (!await current()) return;
+    await refresh(session.user.id);
+    if (!await current()) return;
+    if (!hasMapProfileData(profile)) {
+      router.replace("/profile?onboarding=1");
+    } else router.replace(returnPath as any);
   }
 
   async function submitAuth() {
+    if (!active.current || busy.current) return;
     const normalizedEmail = email.trim();
     setError(null);
     setMessage(null);
@@ -59,6 +101,8 @@ export default function AuthScreen() {
       return;
     }
 
+    busy.current = true;
+    const ticket = ++operation.current;
     setLoading(true);
 
     try {
@@ -67,18 +111,21 @@ export default function AuthScreen() {
           email: normalizedEmail,
           password,
         });
+        if (ticket !== operation.current) return;
 
         if (signUpError) {
           setError(signUpError.message);
           return;
         }
 
-        if (data.user) {
-          await finishAuth(data.user.id, data.user.email ?? normalizedEmail);
+        if (data.session) {
+          await finishAuth(data.session, ticket);
           return;
         }
 
         setMessage("Check your email to confirm your account, then sign in.");
+        setPassword("");
+        setConfirmPassword("");
         setMode("sign-in");
         return;
       }
@@ -87,23 +134,24 @@ export default function AuthScreen() {
         email: normalizedEmail,
         password,
       });
+      if (ticket !== operation.current) return;
 
       if (signInError) {
         setError(signInError.message);
         return;
       }
 
-      if (data.user) {
-        await finishAuth(data.user.id, data.user.email ?? normalizedEmail);
-      }
+      if (data.session) await finishAuth(data.session, ticket);
+      else setError("No sign-in session was established. Please try again.");
     } catch (authError: any) {
-      setError(authError?.message ?? "Authentication failed. Please try again.");
+      if (ticket === operation.current) setError(authError?.message ?? "Authentication failed. Please try again.");
     } finally {
-      setLoading(false);
+      if (ticket === operation.current) { busy.current = false; expectedToken.current = null; setLoading(false); }
     }
   }
 
   function switchMode(nextMode: AuthMode) {
+    if (busy.current) return;
     setMode(nextMode);
     setError(null);
     setMessage(null);
@@ -124,6 +172,7 @@ export default function AuthScreen() {
 
         <View style={styles.authModeRow}>
           <Pressable
+            disabled={loading}
             onPress={() => switchMode("sign-in")}
             style={[styles.authModeButton, !isSignUp && styles.authModeButtonActive]}
           >
@@ -132,6 +181,7 @@ export default function AuthScreen() {
             </Text>
           </Pressable>
           <Pressable
+            disabled={loading}
             onPress={() => switchMode("sign-up")}
             style={[styles.authModeButton, isSignUp && styles.authModeButtonActive]}
           >
@@ -142,6 +192,8 @@ export default function AuthScreen() {
         </View>
 
         <TextInput
+          testID="auth-email"
+          accessibilityLabel="Email"
           value={email}
           onChangeText={setEmail}
           autoCapitalize="none"
@@ -152,6 +204,8 @@ export default function AuthScreen() {
           style={styles.authInput}
         />
         <TextInput
+          testID="auth-password"
+          accessibilityLabel="Password"
           value={password}
           onChangeText={setPassword}
           autoCapitalize="none"
@@ -163,6 +217,8 @@ export default function AuthScreen() {
         />
         {isSignUp ? (
           <TextInput
+            testID="auth-confirm-password"
+            accessibilityLabel="Confirm password"
             value={confirmPassword}
             onChangeText={setConfirmPassword}
             autoCapitalize="none"
@@ -178,6 +234,8 @@ export default function AuthScreen() {
         {message ? <Text style={styles.authMessage}>{message}</Text> : null}
 
         <Pressable
+          testID="auth-submit"
+          accessibilityLabel={isSignUp ? "Create account" : "Sign in"}
           onPress={submitAuth}
           disabled={loading}
           style={({ pressed }) => [
@@ -193,6 +251,8 @@ export default function AuthScreen() {
         </Pressable>
         {!isSignUp ? (
           <Pressable
+            testID="auth-forgot-password"
+            accessibilityLabel="Forgot password"
             onPress={() => router.push({ pathname: "/reset-password", params: { returnTo: "/auth" } })}
             style={{ alignItems: "center", padding: 12 }}
           >

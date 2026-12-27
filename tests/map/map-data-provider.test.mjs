@@ -20,25 +20,66 @@ function deferred() {
 const ok = (data = []) => ({ data, error: null });
 const profile = id => ({ id, username: id, display_name: id, photo_url: null,
   location_visibility: 'everyone', profile_visibility: 'public' });
-const loc = (id, lat = 30, time = '2026-01-01T00:00:00Z') => ({ user_id: id, lat, lng: -90, updated_at: time });
+const freshTime = new Date().toISOString();
+const upcomingTime = new Date(Date.now() + 86400000).toISOString();
+const loc = (id, lat = 30, time = freshTime) => ({ user_id: id, lat, lng: -90, updated_at: time });
 const meet = (id, owner = 'A', sandbox = false) => ({ id, created_by: owner, is_sandbox: sandbox,
-  is_public: true, start_time: '2026-12-20T00:00:00Z' });
+  is_public: true, status: 'upcoming', start_time: upcomingTime, end_time: null });
+const isDiscovery = q => q.table === 'meets' && q.filters.some(([method, column, value]) => method === 'eq' && column === 'is_public' && value === true);
 
 async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' } = {}) {
   const hooks = [], effects = [], requests = [], channels = [], removed = [], prefetches = [];
   let index = 0, dirty = true, mounted = true, value, listener;
   let authId = initial;
   let accountValue = { account, accessScope: scope };
+  let now = Date.now(), timerId = 0;
+  const timers = new Map();
+  class FixtureDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  const clock = {
+    setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, at: now + delay }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  function applyQuery(query, result) {
+    if (result.error || !Array.isArray(result.data)) return result;
+    let rows = [...result.data];
+    if (['meets', 'meet_attendees', 'meet_invitations'].includes(query.table)) {
+      for (const [method, column, value] of query.filters) {
+        if (method === 'eq') rows = rows.filter(row => row[column] === value);
+        if (method === 'in') rows = rows.filter(row => value.includes(row[column]));
+        if (method === 'or' && query.table === 'meets') rows = rows.filter(row => row.end_time
+          ? Date.parse(row.end_time) >= now : Date.parse(row.start_time) >= now);
+      }
+    }
+    const orders = query.filters.filter(([method]) => method === 'order');
+    rows.sort((a, b) => {
+      for (const [, column, options] of orders) {
+        const comparison = String(a[column] ?? '').localeCompare(String(b[column] ?? ''));
+        if (comparison) return options.ascending ? comparison : -comparison;
+      }
+      return 0;
+    });
+    const range = query.filters.find(([method]) => method === 'range');
+    const start = range?.[1] ?? 0, end = range?.[2] ?? 999;
+    return { ...result, data: rows.slice(start, Math.min(end + 1, start + 1000)) };
+  }
   const api = {
     reply(query) {
-      if (query.table === 'profiles') {
-        return ok((query.filters.find(f => f[0] === 'in')?.[2] ?? []).map(profile));
-      }
       if (query.table === 'user_home_privacy') return ok([{ user_id: authId, lat: 30, lng: -90, radius_m: 250 }]);
       if (query.table === 'locations') return ok([loc(authId)]);
       return ok();
     },
-    rpc: () => ok(),
+    readableProfiles: query => ok(query.args.p_user_ids.map(profile)),
+    presentations: () => ok(),
+    nearby: () => ok(),
+    rpc(query) {
+      if (query.rpc === 'get_readable_profiles') return api.readableProfiles(query);
+      if (query.rpc === 'get_profile_presentations') return api.presentations(query);
+      assert.equal(query.rpc, 'get_nearby_public_locations');
+      return api.nearby(query);
+    },
     prefetch: () => Promise.resolve(true),
     onState: () => {},
   };
@@ -79,9 +120,10 @@ async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' 
       onAuthStateChange(fn) { listener = fn; return { data: { subscription: { unsubscribe() { listener = null; } } } }; },
     },
     from(table) {
+      assert.ok(!['profiles', 'user_memberships', 'profile_customizations'].includes(table), 'Map reads must use privacy-safe profile RPCs, never private billing rows');
       const query = { table, filters: [], columns: '' };
       const builder = {};
-      for (const method of ['select', 'eq', 'or', 'in', 'order', 'limit']) builder[method] = (...args) => {
+      for (const method of ['select', 'eq', 'or', 'in', 'order', 'limit', 'range']) builder[method] = (...args) => {
         if (method === 'select') query.columns = args[0];
         else query.filters.push([method, ...args]);
         return builder;
@@ -90,10 +132,22 @@ async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' 
         query.authId = authId;
         requests.push(query);
         return api.reply(query);
-      }).then(resolve, reject);
+      }).then(result => applyQuery(query, result)).then(resolve, reject);
       return builder;
     },
-    rpc(name, args) { const query = { rpc: name, args, authId }; requests.push(query); return Promise.resolve(api.rpc(query)); },
+    rpc(name, args) {
+      const query = { rpc: name, args, filters: [], columns: '' };
+      return {
+        select(columns) { query.columns = columns; return this; },
+        then(resolve, reject) {
+          return Promise.resolve().then(() => {
+            query.authId = authId;
+            requests.push(query);
+            return api.rpc(query);
+          }).then(resolve, reject);
+        },
+      };
+    },
     channel(name) {
       const channel = { name, handlers: [], on(_event, filter, fn) { this.handlers.push({ ...filter, fn }); return this; }, subscribe() { return this; } };
       channels.push(channel);
@@ -110,10 +164,10 @@ async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' 
     'expo-location': new Proxy({}, { get() { assert.fail('Provider must not request GPS'); } }),
   };
   const exports = {};
-  new Function('exports', 'require', providerCode)(exports, name => {
+  new Function('exports', 'require', 'Date', 'setTimeout', 'clearTimeout', providerCode)(exports, name => {
     assert.ok(name in deps, `Unexpected provider dependency: ${name}`);
     return deps[name];
-  });
+  }, FixtureDate, clock.setTimeout, clock.clearTimeout);
   function render() {
     let turns = 0;
     while (dirty || effects.length) {
@@ -139,6 +193,15 @@ async function fixture({ initial = 'A', hydrate, account = null, scope = 'none' 
   return { api, requests, channels, removed, prefetches, render, drain, auth, emit,
     get value() { return render(); },
     account(next, accessScope) { accountValue = { account: next, accessScope }; dirty = true; render(); },
+    advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!next) break;
+        now = next[1].at; timers.delete(next[0]); next[1].callback(); render();
+      }
+      now = end; render();
+    },
     unmount() { for (const hook of hooks) hook?.cleanup?.(); mounted = false; },
   };
 }
@@ -173,7 +236,9 @@ test('logout is immediate; overrides cannot switch owner; delayed A -> B -> A pr
   const f = await fixture();
   const oldProfiles = deferred(), oldLocations = deferred();
   const original = f.api.reply;
-  f.api.reply = q => q.table === 'profiles' ? oldProfiles.promise : q.table === 'locations' ? oldLocations.promise : original(q);
+  const originalProfiles = f.api.readableProfiles;
+  f.api.readableProfiles = () => oldProfiles.promise;
+  f.api.reply = q => q.table === 'locations' ? oldLocations.promise : original(q);
   const staleSetter = f.value.setMyLiveLocation;
   const oldRefresh = f.value.refresh('A');
   await f.drain();
@@ -191,6 +256,7 @@ test('logout is immediate; overrides cannot switch owner; delayed A -> B -> A pr
   await assert.rejects(f.value.refreshMeets('A'), /session changed/);
   f.auth('A');
   f.api.reply = original;
+  f.api.readableProfiles = originalProfiles;
   await f.value.refresh('A'); await f.drain();
   const snapshot = f.value;
   staleSetter(loc('A', 80));
@@ -230,7 +296,8 @@ test('meet realtime invalidations coalesce with a trailing query, suppressing th
   const old = deferred();
   let meetReads = 0;
   const original = f.api.reply;
-  f.api.reply = q => q.table === 'meets' ? (++meetReads === 1 ? old.promise : ok([meet('latest')])) : original(q);
+  f.api.reply = q => isDiscovery(q) ? (++meetReads === 1 ? old.promise : ok([meet('latest')])) : original(q);
+  const start = f.requests.length;
   const request = f.value.refreshMeets('A');
   await f.drain();
   f.emit('meets'); f.emit('meet_attendees'); f.emit('meet_invitations');
@@ -238,6 +305,10 @@ test('meet realtime invalidations coalesce with a trailing query, suppressing th
   old.resolve(ok([meet('obsolete')]));
   await request; await f.drain();
   assert.equal(meetReads, 2);
+  assert.deepEqual(f.requests.slice(start).filter(q => q.table === 'meets').map(q =>
+    isDiscovery(q) ? 'public-active' : q.filters.some(([method, column, value]) => method === 'eq' && column === 'is_public' && value === false)
+      ? 'private-active' : 'host-history'), ['public-active', 'public-active', 'private-active', 'host-history'],
+  'The obsolete public query never proceeds to private/history reads; the replacement does each once');
   assert.deepEqual(f.value.meets.map(m => m.id), ['latest']);
   assert.ok(f.requests.find(q => q.table === 'meets').columns.includes('is_sandbox'));
   f.unmount();
@@ -281,24 +352,24 @@ test('realtime uses updated friends/blocks; discovery uses current self location
   await f.value.refresh(); await f.drain();
   f.emit('locations', loc('F', 71)); await f.drain();
   assert.equal(f.value.locationsById.F, undefined);
-  const before = f.requests.filter(q => q.rpc).length;
-  f.value.setMyLiveLocation(loc('A', 32)); await f.drain();
-  assert.ok(f.requests.filter(q => q.rpc).length > before);
-  assert.equal(f.requests.filter(q => q.rpc).at(-1).args.p_lat, 32);
+  const before = f.requests.filter(q => q.rpc === 'get_nearby_public_locations').length;
+  f.value.setMyLiveLocation(loc('A', 32)); f.advance(5000); await f.drain();
+  assert.ok(f.requests.filter(q => q.rpc === 'get_nearby_public_locations').length > before);
+  assert.equal(f.requests.filter(q => q.rpc === 'get_nearby_public_locations').at(-1).args.p_lat, 32);
   f.auth('B'); await f.drain();
-  const clean = f.requests.filter(q => q.rpc).length;
+  const clean = f.requests.filter(q => q.rpc === 'get_nearby_public_locations').length;
   f.emit('locations', loc('stranger', 32)); await f.drain();
-  assert.equal(f.requests.filter(q => q.rpc).length, clean, 'Old owner discovery origin was cleared');
+  assert.equal(f.requests.filter(q => q.rpc === 'get_nearby_public_locations').length, clean, 'Old owner discovery origin was cleared');
   f.unmount();
 });
 
 test('profile realtime refreshes snapshot, catches rejected image prefetch and does not trust plan/status-only memberships', async () => {
   const f = await fixture();
   let name = 'first';
-  const original = f.api.reply;
   f.api.prefetch = () => Promise.reject(new Error('image unavailable'));
-  f.api.reply = q => q.table === 'profiles' ? ok([{ ...profile(q.authId), display_name: name, photo_url: 'https://example.test/avatar' }])
-    : q.table === 'user_memberships' ? ok([{ user_id: q.authId, plan: 'premium', status: 'active' }]) : original(q);
+  f.api.readableProfiles = q => ok([{ ...profile(q.authId), display_name: name, photo_url: 'https://example.test/avatar',
+    membership_plan: 'premium', membership_status: 'active' }]);
+  f.api.presentations = q => ok([{ user_id: q.authId, plan: 'premium', status: 'active' }]);
   await f.value.refresh(); await f.drain();
   assert.equal(f.value.profilesById.A.is_active_premium, false);
   name = 'updated';
@@ -334,8 +405,7 @@ test('access expiry immediately hides foreign sandbox cache and queues a new RLS
 test('unmount removes channels/listener and ignores late base-data successes and failures', async () => {
   const f = await fixture();
   const pending = deferred();
-  const original = f.api.reply;
-  f.api.reply = q => q.table === 'profiles' ? pending.promise : original(q);
+  f.api.readableProfiles = () => pending.promise;
   const task = f.value.refresh(); await f.drain();
   f.unmount();
   pending.reject(new Error('late failure'));
@@ -364,10 +434,12 @@ test('stale A success/failure cannot clear B loading or refill caches before B h
   const f = await fixture();
   const aProfiles = deferred(), aLocations = deferred(), bProfiles = deferred();
   const original = f.api.reply;
-  f.api.reply = q => q.table === 'profiles' ? aProfiles.promise : q.table === 'locations' ? aLocations.promise : original(q);
+  f.api.readableProfiles = () => aProfiles.promise;
+  f.api.reply = q => q.table === 'locations' ? aLocations.promise : original(q);
   const a = f.value.refresh(); await f.drain();
   f.auth('B');
-  f.api.reply = q => q.table === 'profiles' ? bProfiles.promise : original(q);
+  f.api.readableProfiles = () => bProfiles.promise;
+  f.api.reply = original;
   const b = f.value.refresh(); await f.drain();
   aProfiles.resolve(ok([{ ...profile('A'), display_name: 'stale success' }]));
   aLocations.reject(new Error('stale A location failure'));
@@ -384,13 +456,13 @@ test('stale A success/failure cannot clear B loading or refill caches before B h
 
 test('current profile errors preserve successful locations and retry clears errors without caching the failed refresh', async () => {
   const f = await fixture();
-  const original = f.api.reply;
-  f.api.reply = q => q.table === 'profiles' ? { data: null, error: { message: 'profile unavailable' } } : original(q);
+  const original = f.api.readableProfiles;
+  f.api.readableProfiles = () => ({ data: null, error: { message: 'profile unavailable' } });
   await f.value.refresh(); await f.drain();
   assert.equal(f.value.error, 'profile unavailable');
   assert.equal(f.value.loading, false);
   assert.equal(f.value.locationsById.A.user_id, 'A');
-  f.api.reply = original;
+  f.api.readableProfiles = original;
   await f.value.refresh(); await f.drain();
   assert.equal(f.value.error, null);
   assert.equal(f.value.profilesById.A.id, 'A');
@@ -419,7 +491,7 @@ test('invalidation during the trailing meet query schedules another query, inclu
   const first = deferred(), second = deferred();
   let reads = 0;
   const original = f.api.reply;
-  f.api.reply = q => q.table === 'meets' ? (++reads === 1 ? first.promise : reads === 2 ? second.promise : ok([meet('final')])) : original(q);
+  f.api.reply = q => isDiscovery(q) ? (++reads === 1 ? first.promise : reads === 2 ? second.promise : ok([meet('final')])) : original(q);
   const request = f.value.refreshMeets(); await f.drain();
   f.emit('meets');
   first.resolve(ok([meet('first')])); await f.drain();
@@ -437,15 +509,17 @@ test('late discovery and realtime profile enrichment from a previous owner canno
   const f = await fixture();
   const discovery = deferred(), enrichment = deferred();
   const original = f.api.reply;
+  const originalProfiles = f.api.readableProfiles;
   f.api.reply = q => q.table === 'friendships' ? ok([{ user_id: q.authId, friend_id: 'F' }]) : original(q);
   await f.value.refresh(); await f.drain();
-  f.api.rpc = () => discovery.promise;
-  f.api.reply = q => q.table === 'profiles' ? enrichment.promise : original(q);
+  f.api.nearby = () => discovery.promise;
+  f.api.readableProfiles = () => enrichment.promise;
   f.value.setMyLiveLocation(loc('A', 31));
-  f.emit('locations', loc('F', 70)); await f.drain();
+  f.emit('locations', loc('F', 70)); f.advance(5000); await f.drain();
   f.auth('B');
   f.api.reply = original;
-  f.api.rpc = () => ok();
+  f.api.nearby = () => ok();
+  f.api.readableProfiles = originalProfiles;
   await f.value.refresh(); await f.drain();
   discovery.resolve(ok([loc('old-public')]));
   enrichment.resolve(ok([profile('F')]));
@@ -463,7 +537,7 @@ test('an in-flight sandbox result cannot repopulate expired access while its rep
   const before = deferred(), after = deferred();
   let reads = 0;
   const original = f.api.reply;
-  f.api.reply = q => q.table === 'meets' ? (++reads === 1 ? before.promise : after.promise) : original(q);
+  f.api.reply = q => isDiscovery(q) ? (++reads === 1 ? before.promise : after.promise) : original(q);
   const request = f.value.refreshMeets(); await f.drain();
   f.account({ ...lease, sandboxAccess: null }, 'none');
   before.resolve(ok([meet('restricted', 'B', true)])); await f.drain();
@@ -478,7 +552,7 @@ test('an in-flight sandbox result cannot repopulate expired access while its rep
 test('background discovery can remain unresolved without blocking full refresh or leaving the data loader active', async () => {
   const f = await fixture();
   const gpsOrDiscovery = deferred();
-  f.api.rpc = () => gpsOrDiscovery.promise;
+  f.api.nearby = () => gpsOrDiscovery.promise;
   f.value.setMyLiveLocation(loc('A', 31));
   await f.value.refresh(); await f.drain();
   assert.equal(f.value.loading, false);
@@ -492,8 +566,9 @@ test('background discovery can remain unresolved without blocking full refresh o
 test('a meet invalidation in the closing microtask is not lost between the drain loop and promise cleanup', async () => {
   const f = await fixture();
   const original = f.api.reply;
+  const start = f.requests.length;
   let reads = 0;
-  f.api.reply = q => q.table === 'meets' ? ok([meet(++reads === 1 ? 'closing' : 'last')]) : original(q);
+  f.api.reply = q => isDiscovery(q) ? ok([meet(++reads === 1 ? 'closing' : 'last')]) : original(q);
   f.api.onState = next => {
     if (Array.isArray(next) && next[0]?.id === 'closing') {
       void Promise.resolve().then(() => f.emit('meets'));
@@ -501,6 +576,11 @@ test('a meet invalidation in the closing microtask is not lost between the drain
   };
   await f.value.refreshMeets(); await f.drain();
   assert.equal(reads, 2);
+  const requests = f.requests.slice(start);
+  assert.equal(requests.filter(q => q.table === 'meets' && q.filters.some(([method, column, value]) => method === 'eq' && column === 'is_public' && value === false)).length, 2,
+    'Both closing-microtask drains include their active-private window');
+  assert.equal(requests.filter(q => q.table === 'meets' && q.filters.some(([method, column]) => method === 'eq' && column === 'created_by')).length, 2,
+    'Both closing-microtask drains include their bounded host history');
   assert.deepEqual(f.value.meets.map(m => m.id), ['last']);
   f.unmount();
 });
@@ -511,18 +591,18 @@ test('discovery cannot overwrite fresh local GPS or friend locations with old RP
   f.api.reply = query => query.table === 'friendships'
     ? ok([{ user_id: 'A', friend_id: 'F' }]) : original(query);
   await f.value.refresh(); await f.drain();
-  const freshFriend = loc('F', 32, '2026-12-01T12:00:00Z');
+  const freshFriend = loc('F', 32, new Date(Date.now() - 1000).toISOString());
   f.emit('locations', freshFriend); await f.drain();
   const upload = deferred(), discovery = deferred();
-  f.api.rpc = () => discovery.promise;
-  const freshSelf = loc('A', 31, '2026-12-01T12:00:01Z');
+  f.api.nearby = () => discovery.promise;
+  const freshSelf = loc('A', 31, new Date().toISOString());
   f.value.setMyLiveLocation(freshSelf);
   // MapScreen's upload can still be pending when discovery reads the old DB row.
   let uploaded = false;
   const uploadTask = upload.promise.then(() => { uploaded = true; });
-  await f.drain();
-  assert.equal(f.requests.filter(query => query.rpc).at(-1).args.p_lat, freshSelf.lat);
-  const nearby = loc('nearby', 31.0001, '2026-12-01T12:00:00Z');
+  f.advance(5000); await f.drain();
+  assert.equal(f.requests.filter(query => query.rpc === 'get_nearby_public_locations').at(-1).args.p_lat, freshSelf.lat);
+  const nearby = loc('nearby', 31.0001, new Date(Date.now() - 1000).toISOString());
   discovery.resolve(ok([loc('A', 30), loc('F', 30.0001), nearby]));
   await f.drain();
   assert.equal(uploaded, false);

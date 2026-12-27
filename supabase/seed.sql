@@ -1,0 +1,2 @@
+-- Deterministic UI fixtures are created by scripts/e2e/seed.mjs after reset.
+-- Keep the default local seed non-destructive for ordinary Supabase development.

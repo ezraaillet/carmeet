@@ -43,7 +43,7 @@ export function hasMapProfileData(profile: MapProfileFields | null | undefined) 
 
 export async function ensureMinimalProfileExists(
   uid: string,
-  email?: string | null
+  _email?: string | null
 ) {
   const { supabase } = await import("@/database/supabase");
 
@@ -61,16 +61,11 @@ export async function ensureMinimalProfileExists(
     return data;
   }
 
-  const resolvedEmail =
-    email ??
-    (await supabase.auth.getUser()).data.user?.email ??
-    null;
-
   const payload = {
     id: uid,
-    username: resolvedEmail ? resolvedEmail.split("@")[0] : null,
+    username: null,
     display_name: null,
-    location_visibility: "everyone",
+    location_visibility: "none",
     photo_url: null,
   };
 

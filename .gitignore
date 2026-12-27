@@ -43,3 +43,6 @@ app-example
 # generated native folders
 /ios
 /android
+
+# Generated local E2E credentials, state, and artifacts
+/.e2e/

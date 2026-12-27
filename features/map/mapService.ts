@@ -35,13 +35,22 @@ export async function fetchUserMarkerCardData(
   options: { includeCars?: boolean } = {},
 ) {
   return Promise.all([
-    supabase
-      .from("profiles")
-      .select(
-        "id, username, display_name, photo_url, banner_url, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, profile_visibility, location_visibility"
-      )
-      .eq("id", userId)
-      .maybeSingle<Profile>(),
+    (async () => {
+      const [profile, presentation] = await Promise.all([
+        supabase.rpc("get_readable_profiles", { p_user_ids: [userId] })
+          .select("id, username, display_name, photo_url, banner_url, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, profile_visibility, location_visibility")
+          .maybeSingle<Profile>(),
+        supabase.rpc("get_profile_presentations", { p_user_ids: [userId] }).then(
+          (result) => result, () => ({ data: null, error: { message: "Presentation unavailable." } })),
+      ]);
+      if (!profile.data) return profile;
+      const style = presentation.error ? null : presentation.data?.find((row: any) => row.user_id === userId);
+      const premium = style?.is_active_premium === true;
+      return { ...profile, data: { ...profile.data, is_active_premium: premium,
+        accent_color: premium ? style?.accent_color ?? null : null,
+        ...(!premium && userId !== myUserId ? { instagram_handle: null, tiktok_handle: null, twitter_handle: null, snapchat_handle: null } : {}),
+      } };
+    })(),
     options.includeCars === false
       ? Promise.resolve({ data: [], error: null })
       : fetchUserCars(userId),

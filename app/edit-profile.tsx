@@ -28,7 +28,7 @@ import {
   setLocationTrackingMode,
   type LocationTrackingMode,
 } from "@/features/location/locationTracking";
-import { removePushTokenForUser } from "@/features/notifications/pushNotifications";
+import { removePushTokenForUser, suspendPushNotificationRegistration } from "@/features/notifications/pushNotifications";
 import {
   getPremiumOffering,
   hasPremiumEntitlement,
@@ -45,6 +45,7 @@ import { supabase } from "../database/supabase";
 import { useMapData } from "@/components/MapDataProvider";
 import { useUserAccount } from "@/components/UserAccountProvider";
 import CarManager from "@/components/CarManager";
+import { getSupportLinks } from "@/features/support/supportLinks";
 
 type ProfileRow = {
   id: string;
@@ -55,6 +56,8 @@ type ProfileRow = {
   home_privacy_lat?: number | null;
   home_privacy_lng?: number | null;
   home_privacy_radius_m?: number | null;
+  home_privacy_loaded?: boolean;
+  home_privacy_error?: string | null;
   bio?: string | null;
   city?: string | null;
   state?: string | null;
@@ -155,11 +158,27 @@ export default function EditProfileScreen() {
   const params = useLocalSearchParams<{ section?: string }>();
   const {
     myUserId,
+    sessionEpoch = 0,
     profilesById,
     refresh,
     loading: mapDataLoading,
   } = useMapData();
   const { account, isPremium: accountIsPremium, accessScope, refreshAccount } = useUserAccount();
+  const identity = useMemo(() => ({ userId: myUserId, epoch: sessionEpoch }), [myUserId, sessionEpoch]);
+  const identityRef = useRef(identity);
+  identityRef.current = identity;
+  const mountedRef = useRef(true);
+  const saveFlightRef = useRef<object | null>(null);
+  const billingFlightRef = useRef<object | null>(null);
+  const accountFlightRef = useRef<object | null>(null);
+  const pinGenerationRef = useRef(0);
+  const support = getSupportLinks();
+  const isCurrent = (owner: typeof identity) => mountedRef.current && identityRef.current === owner;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
     params.section === "subscription" || params.section === "cars" ? params.section : "main",
@@ -170,13 +189,16 @@ export default function EditProfileScreen() {
   const [displayName, setDisplayName] = useState("");
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [bannerUrl, setBannerUrl] = useState<string | null>(null);
-  const [locationVis, setLocationVis] = useState("everyone");
+  const [locationVis, setLocationVis] = useState("none");
   const [homePrivacyEnabled, setHomePrivacyEnabled] = useState(false);
   const [homePrivacyLat, setHomePrivacyLat] = useState<number | null>(null);
   const [homePrivacyLng, setHomePrivacyLng] = useState<number | null>(null);
   const [homePrivacyRadiusMiles, setHomePrivacyRadiusMiles] = useState(HOME_PRIVACY_MIN_MILES);
   const [homePrivacyLoading, setHomePrivacyLoading] = useState(false);
   const [homePrivacyError, setHomePrivacyError] = useState<string | null>(null);
+  const [homePrivacyLoaded, setHomePrivacyLoaded] = useState(false);
+  const [homePrivacyDirty, setHomePrivacyDirty] = useState(false);
+  const [privacyRetry, setPrivacyRetry] = useState(0);
   const [locationTrackingMode, setLocationTrackingModeState] =
     useState<LocationTrackingMode>("while_using");
   const [locationTrackingError, setLocationTrackingError] = useState<string | null>(null);
@@ -197,6 +219,8 @@ export default function EditProfileScreen() {
   const [saving, setSaving] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [accountActionLoading, setAccountActionLoading] = useState(false);
+  const deletionRef = useRef<{ owner: typeof identity; cleaned: boolean; deleted: boolean } | null>(null);
+  const [deletionStatus, setDeletionStatus] = useState<{ owner: typeof identity; deleted: boolean } | null>(null);
   const [premiumPackages, setPremiumPackages] = useState<PurchasesPackage[]>([]);
   const [offeringLoading, setOfferingLoading] = useState(false);
   const [offeringError, setOfferingError] = useState<string | null>(null);
@@ -207,6 +231,7 @@ export default function EditProfileScreen() {
   useFocusEffect(
     useCallback(() => {
       return () => {
+        pinGenerationRef.current++;
         setActiveSection("main");
         setLocationTrackingError(null);
       };
@@ -266,7 +291,7 @@ export default function EditProfileScreen() {
     setDisplayName(row?.display_name ?? "");
     setPhotoUrl(row?.photo_url ?? null);
     setBannerUrl(row?.banner_url ?? null);
-    setLocationVis(row?.location_visibility ?? "everyone");
+    setLocationVis(row?.location_visibility ?? "none");
     const hasHomePrivacy = Number.isFinite(row?.home_privacy_lat) && Number.isFinite(row?.home_privacy_lng) &&
       Number.isFinite(row?.home_privacy_radius_m);
     setHomePrivacyEnabled(hasHomePrivacy);
@@ -275,6 +300,10 @@ export default function EditProfileScreen() {
     setHomePrivacyRadiusMiles(hasHomePrivacy
       ? Math.min(HOME_PRIVACY_MAX_MILES, Math.max(HOME_PRIVACY_MIN_MILES, (row?.home_privacy_radius_m ?? 0) / 1609.344))
       : HOME_PRIVACY_MIN_MILES);
+    setHomePrivacyLoaded(row?.home_privacy_loaded === true);
+    if (row?.home_privacy_loaded === true) setHomePrivacyLoading(false);
+    setHomePrivacyDirty(false);
+    setHomePrivacyError(row?.home_privacy_error ?? null);
     setBio(row?.bio ?? "");
     setInstagramHandle(row?.instagram_handle ?? "");
     setTiktokHandle(row?.tiktok_handle ?? "");
@@ -307,8 +336,25 @@ export default function EditProfileScreen() {
   }, []);
 
   useEffect(() => {
-    void getLocationTrackingMode().then(setLocationTrackingModeState);
-  }, []);
+    let cancelled = false;
+    setSaving(false);
+    setSigningOut(false);
+    setAccountActionLoading(false);
+    setBillingLoading(false);
+    setLocationTrackingRequesting(false);
+    setHomePrivacyLoading(false);
+    pinGenerationRef.current++;
+    setLocationTrackingModeState("while_using");
+    void getLocationTrackingMode().then((mode) => {
+      if (!cancelled) setLocationTrackingModeState(mode);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [identity]);
+
+  useEffect(() => {
+    const generation = pinGenerationRef;
+    return () => { generation.current++; };
+  }, [activeSection, identity]);
 
   useEffect(() => {
     let cancelled = false;
@@ -348,7 +394,42 @@ export default function EditProfileScreen() {
     return () => {
       cancelled = true;
     };
-  }, [hydrateProfile, myUserId, cachedSelfProfile]);
+  }, [hydrateProfile, myUserId, sessionEpoch, cachedSelfProfile]);
+
+  useEffect(() => {
+    if (activeSection !== "privacy" || !myUserId || homePrivacyLoaded) {
+      setHomePrivacyLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const owner = identity;
+    setHomePrivacyLoading(true);
+    void (async () => {
+      try {
+        const { data, error: privacyError } = await supabase.from("user_home_privacy")
+          .select("lat, lng, radius_m").eq("user_id", myUserId).maybeSingle();
+        if (cancelled || identityRef.current !== owner) return;
+        if (privacyError) throw privacyError;
+        setHomePrivacyEnabled(Boolean(data));
+        setHomePrivacyLat(data?.lat ?? null);
+        setHomePrivacyLng(data?.lng ?? null);
+        setHomePrivacyRadiusMiles(data ? data.radius_m / 1609.344 : HOME_PRIVACY_MIN_MILES);
+        setHomePrivacyLoaded(true);
+        setHomePrivacyDirty(false);
+        setHomePrivacyError(null);
+        setProfile((previous) => previous?.id === myUserId ? { ...previous, home_privacy_loaded: true,
+          home_privacy_error: null, home_privacy_lat: data?.lat ?? null, home_privacy_lng: data?.lng ?? null,
+          home_privacy_radius_m: data?.radius_m ?? null } : previous);
+      } catch {
+        if (!cancelled && identityRef.current === owner) {
+          setHomePrivacyError("Could not load your home privacy zone. Retry before changing privacy settings. Your saved zone has not been changed.");
+        }
+      } finally {
+        if (!cancelled && identityRef.current === owner) setHomePrivacyLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [activeSection, homePrivacyLoaded, identity, myUserId, privacyRetry]);
 
   useEffect(() => {
     let cancelled = false;
@@ -471,26 +552,22 @@ export default function EditProfileScreen() {
   }
 
   function cancelSectionEditing() {
+    if (saving) return;
+    pinGenerationRef.current++;
+    setHomePrivacyLoading(false);
     if (profile) hydrateProfile(profile);
-    void getLocationTrackingMode().then(setLocationTrackingModeState);
+    const owner = identity;
+    void getLocationTrackingMode().then((mode) => {
+      if (isCurrent(owner)) setLocationTrackingModeState(mode);
+    }).catch(() => {});
     setLocationTrackingError(null);
     setActiveSection("main");
   }
 
-  async function chooseLocationTrackingMode(mode: LocationTrackingMode) {
+  function chooseLocationTrackingMode(mode: LocationTrackingMode) {
+    if (saving) return;
     setLocationTrackingModeState(mode);
     setLocationTrackingError(null);
-    if (mode !== "always") return;
-
-    setLocationTrackingRequesting(true);
-    const result = await setLocationTrackingMode("always");
-    setLocationTrackingRequesting(false);
-    setLocationTrackingModeState(result.mode);
-    if (result.denied) {
-      setLocationTrackingError(
-        "iPhone did not grant Always access. Tap Open iPhone Settings, choose Location, set Cruizr to Always, then return here and save again.",
-      );
-    }
   }
 
   function openLocationSettings() {
@@ -503,10 +580,15 @@ export default function EditProfileScreen() {
   }
 
   async function setHomePrivacyPin() {
+    if (!homePrivacyLoaded || saving) return;
+    const owner = identity;
+    const pinGeneration = ++pinGenerationRef.current;
+    const currentPin = () => isCurrent(owner) && pinGenerationRef.current === pinGeneration;
     setHomePrivacyLoading(true);
     setHomePrivacyError(null);
     try {
       const permission = await Location.requestForegroundPermissionsAsync();
+      if (!currentPin()) return;
       if (permission.status !== "granted") {
         setHomePrivacyError("Location permission is needed to set your home pin.");
         return;
@@ -514,90 +596,106 @@ export default function EditProfileScreen() {
       const position = await Location.getCurrentPositionAsync({
         accuracy: Location.Accuracy.High,
       });
+      if (!currentPin()) return;
       setHomePrivacyLat(position.coords.latitude);
       setHomePrivacyLng(position.coords.longitude);
       setHomePrivacyEnabled(true);
+      setHomePrivacyDirty(true);
     } catch {
-      setHomePrivacyError("Could not get your current location. Please try again.");
+      if (currentPin()) setHomePrivacyError("Could not get your current location. Please try again.");
     } finally {
-      setHomePrivacyLoading(false);
+      if (currentPin()) setHomePrivacyLoading(false);
     }
   }
 
-  async function saveProfile(returnToMain = false) {
-    if (!myUserId) return;
+  async function checkedSession(owner: typeof identity) {
+    const { data, error: sessionError } = await supabase.auth.getSession();
+    if (!isCurrent(owner) || sessionError || !data.session?.access_token || data.session.user.id !== owner.userId) {
+      throw new Error("Your session changed. Please try again.");
+    }
+    return data.session;
+  }
 
+  async function saveProfile(returnToMain = false) {
+    if (!myUserId || !isCurrent(identity) || saveFlightRef.current === identity) return;
+    const owner = identity;
+    const privacySection = activeSection === "privacy";
+    if (!privacySection && !username.trim() && !displayName.trim()) {
+      setError("Choose a username or display name before saving your profile.");
+      return;
+    }
+    if (privacySection && (!homePrivacyLoaded || homePrivacyLoading)) {
+      setError("Load your saved home privacy settings before saving this section.");
+      return;
+    }
+    if (privacySection && homePrivacyEnabled && (homePrivacyLat === null || homePrivacyLng === null)) {
+      setError("Set a home pin before saving the home privacy zone.");
+      return;
+    }
+    saveFlightRef.current = owner;
     setSaving(true);
     setError(null);
-
-    if (activeSection === "privacy") {
-      const trackingResult = await setLocationTrackingMode(
-        locationTrackingMode,
-      );
-      setLocationTrackingModeState(trackingResult.mode);
-      if (trackingResult.denied) {
-        setLocationTrackingError(
-          "iPhone did not grant Always access. Open iPhone Settings, choose Location, set Cruizr to Always, then return here and save again.",
-        );
-        setSaving(false);
-        return;
-      }
-      setLocationTrackingError(null);
-      if (homePrivacyEnabled && (homePrivacyLat === null || homePrivacyLng === null)) {
-        setError("Set a home pin before saving the home privacy zone.");
-        setSaving(false);
-        return;
-      }
-    }
-
-    const payload = {
+    try {
+      const session = await checkedSession(owner);
+      const payload = privacySection ? { location_visibility: locationVis } : {
       username: username.trim() || null,
       display_name: displayName.trim() || null,
       photo_url: photoUrl || null,
       banner_url: bannerUrl || null,
-      location_visibility: locationVis || null,
       bio: bio.trim() || null,
-      instagram_handle: instagramHandle.trim() || null,
-      tiktok_handle: tiktokHandle.trim() || null,
-      twitter_handle: twitterHandle.trim() || null,
-      snapchat_handle: snapchatHandle.trim() || null,
+      ...(isPremium ? {
+        instagram_handle: instagramHandle.trim() || null,
+        tiktok_handle: tiktokHandle.trim() || null,
+        twitter_handle: twitterHandle.trim() || null,
+        snapchat_handle: snapchatHandle.trim() || null,
+      } : {}),
       onboarded: true,
-    };
+      };
+      const { data, error: upErr } = await supabase.from("profiles").update(payload)
+        .eq("id", myUserId).setHeader("Authorization", `Bearer ${session.access_token}`)
+        .select("*").single<ProfileRow>();
+      if (!isCurrent(owner)) return;
+      if (upErr || !data) throw upErr ?? new Error("Your profile could not be saved.");
 
-    const { data, error: upErr } = await supabase
-      .from("profiles")
-      .update(payload)
-      .eq("id", myUserId)
-      .select("*")
-      .single<ProfileRow>();
-
-    if (upErr) {
-      setError(upErr.message);
-      setSaving(false);
-      return;
-    }
-
-    const privacyResult = homePrivacyEnabled
-      ? await supabase.from("user_home_privacy").upsert({
-          user_id: myUserId,
-          lat: homePrivacyLat,
-          lng: homePrivacyLng,
-          radius_m: homePrivacyRadiusMiles * 1609.344,
-        }, { onConflict: "user_id" })
-      : await supabase.from("user_home_privacy").delete().eq("user_id", myUserId);
-    if (privacyResult.error) {
-      setError(privacyResult.error.message);
-      setSaving(false);
-      return;
-    }
-
-    hydrateProfile(data);
-    await refresh(myUserId);
-    setSaving(false);
-    if (returnToMain) {
-      setActiveSection("main");
-    } else {
-      router.back();
+      // Only an explicit edit of successfully loaded privacy settings may mutate the zone.
+      if (privacySection && homePrivacyDirty) {
+        const privacySession = await checkedSession(owner);
+        const query = homePrivacyEnabled
+          ? supabase.from("user_home_privacy").upsert({ user_id: myUserId, lat: homePrivacyLat,
+              lng: homePrivacyLng, radius_m: homePrivacyRadiusMiles * 1609.344 }, { onConflict: "user_id" })
+          : supabase.from("user_home_privacy").delete().eq("user_id", myUserId);
+        const result = await query.setHeader("Authorization", `Bearer ${privacySession.access_token}`);
+        if (!isCurrent(owner)) return;
+        if (result.error) throw result.error;
+      }
+      if (privacySection) {
+        await checkedSession(owner);
+        setLocationTrackingRequesting(true);
+        const trackingResult = await setLocationTrackingMode(locationTrackingMode, myUserId);
+        if (!isCurrent(owner)) return;
+        setLocationTrackingModeState(trackingResult.mode);
+        if (trackingResult.denied) {
+          setLocationTrackingError("Your visibility settings were saved, but iPhone did not grant Always access. Open iPhone Settings to enable it, then save again.");
+          return;
+        }
+        setLocationTrackingError(null);
+      }
+      hydrateProfile({ ...profile, ...data, home_privacy_loaded: homePrivacyLoaded,
+        home_privacy_lat: homePrivacyEnabled ? homePrivacyLat : null,
+        home_privacy_lng: homePrivacyEnabled ? homePrivacyLng : null,
+        home_privacy_radius_m: homePrivacyEnabled ? homePrivacyRadiusMiles * 1609.344 : null });
+      await refresh(myUserId);
+      if (!isCurrent(owner)) return;
+      if (returnToMain) setActiveSection("main");
+      else router.back();
+    } catch (saveError: unknown) {
+      if (isCurrent(owner)) setError(saveError instanceof Error ? saveError.message : (saveError as { message?: string })?.message ?? "Could not save settings. Please try again.");
+    } finally {
+      if (saveFlightRef.current === owner) saveFlightRef.current = null;
+      if (isCurrent(owner)) {
+        setSaving(false);
+        setLocationTrackingRequesting(false);
+      }
     }
   }
 
@@ -639,43 +737,71 @@ export default function EditProfileScreen() {
   }
 
   async function handleSignOut() {
+    if (accountFlightRef.current === identity) return;
+    const owner = identity;
+    const resumePush = myUserId ? suspendPushNotificationRegistration(myUserId) : () => {};
+    let signedOut = false;
+    accountFlightRef.current = owner;
     setSigningOut(true);
-    if (myUserId) await removePushTokenForUser(myUserId);
-    await setLocationTrackingMode("while_using");
-    const { error: signOutErr } = await supabase.auth.signOut();
-    setSigningOut(false);
-
-    if (signOutErr) {
-      Alert.alert("Could not sign out", signOutErr.message);
-      return;
+    try {
+      if (deletionRef.current?.owner !== owner || !deletionRef.current.cleaned) {
+        await checkedSession(owner);
+        await setLocationTrackingMode("while_using", myUserId ?? undefined);
+        if (!isCurrent(owner)) return;
+        if (myUserId) await removePushTokenForUser(myUserId);
+        await checkedSession(owner);
+      }
+      if (!isCurrent(owner)) return;
+      const { error: signOutErr } = await supabase.auth.signOut(
+        deletionRef.current?.owner === owner ? { scope: "local" } : undefined);
+      if (signOutErr) throw signOutErr;
+      signedOut = true;
+      if (isCurrent(owner)) router.replace("/map");
+    } catch {
+      if (isCurrent(owner)) Alert.alert("Could not safely sign out", deletionRef.current?.owner === owner
+        ? "Your location and notification cleanup is complete. Session sign-out could not finish; reconnect and use Finish signing out to retry without repeating deletion."
+        : "Location or notification cleanup could not finish. Check your connection and try again.");
+    } finally {
+      if (!signedOut && isCurrent(owner) && deletionRef.current?.owner !== owner) resumePush();
+      if (accountFlightRef.current === owner) accountFlightRef.current = null;
+      if (isCurrent(owner)) setSigningOut(false);
     }
-
-    router.replace("/map");
   }
 
   async function exportAccountData() {
+    if (accountFlightRef.current === identity) return;
+    const owner = identity;
+    accountFlightRef.current = owner;
     setAccountActionLoading(true);
-    const { data, error: exportError } = await supabase.rpc("export_my_account_data");
-    setAccountActionLoading(false);
-    if (exportError || !data) {
-      Alert.alert("Could not export data", exportError?.message ?? "Try again.");
-      return;
+    try {
+      const session = await checkedSession(owner);
+      const { data, error: exportError } = await supabase.rpc("export_my_account_data")
+        .setHeader("Authorization", `Bearer ${session.access_token}`);
+      if (!isCurrent(owner)) return;
+      if (exportError || !data) throw exportError ?? new Error("No export returned");
+      await Share.share({ title: "Cruizr account data export", message: JSON.stringify(data, null, 2) });
+    } catch {
+      if (isCurrent(owner)) Alert.alert("Could not export data", "Check your connection and try again.");
+    } finally {
+      if (accountFlightRef.current === owner) accountFlightRef.current = null;
+      if (isCurrent(owner)) setAccountActionLoading(false);
     }
-    await Share.share({
-      title: "Cruizr account data export",
-      message: JSON.stringify(data, null, 2),
-    });
   }
 
   async function runBillingAction(kind: "purchase" | "restore", premiumPackage?: PurchasesPackage) {
-    if (!myUserId || billingLoading || (kind === "purchase" && (isPremium || !premiumPackage))) return;
+    if (!myUserId || !isCurrent(identity) || billingFlightRef.current === identity ||
+      (kind === "purchase" && (isPremium || !premiumPackage))) return;
+    const owner = identity;
+    billingFlightRef.current = owner;
     const userId = myUserId;
     setBillingLoading(true);
     try {
       let databaseHasPremium = false;
       const { snapshot, hadStoreEntitlement } = await completeBillingAction({
-        store: () => kind === "purchase"
-          ? purchasePremiumPackage(userId, premiumPackage!) : restorePremiumPurchases(userId),
+        store: () => {
+          if (!isCurrent(owner)) throw new Error("Billing session changed");
+          return kind === "purchase" ? purchasePremiumPackage(userId, premiumPackage!) : restorePremiumPurchases(userId);
+        },
         sdkHasPremium: hasPremiumEntitlement,
         reconcile: () => reconcilePremium(userId),
         refresh: async () => {
@@ -691,7 +817,7 @@ export default function EditProfileScreen() {
         },
       });
       const { data: current } = await supabase.auth.getSession();
-      if (current.session?.user.id !== userId) return;
+      if (!isCurrent(owner) || current.session?.user.id !== userId) return;
       if (snapshot.isPremium && databaseHasPremium) {
         Alert.alert(kind === "restore" ? "Purchases restored" : "Premium active",
           snapshot.accessScope === "sandbox"
@@ -705,35 +831,95 @@ export default function EditProfileScreen() {
     } catch (billingError: unknown) {
       const cancelled = typeof billingError === "object" && billingError !== null &&
         "userCancelled" in billingError && billingError.userCancelled === true;
-      if (!cancelled) Alert.alert("Billing could not be confirmed", "Your purchase or restoration has not been verified. Check your connection and try Restore purchases again. Do not purchase again if the store already charged you.");
+      if (isCurrent(owner) && !cancelled) Alert.alert("Billing could not be confirmed", "Your purchase or restoration has not been verified. Check your connection and try Restore purchases again. Do not purchase again if the store already charged you.");
     } finally {
-      setBillingLoading(false);
+      if (billingFlightRef.current === owner) billingFlightRef.current = null;
+      if (isCurrent(owner)) setBillingLoading(false);
+    }
+  }
+
+  async function deleteAccount(owner: typeof identity) {
+    if (!isCurrent(owner) || accountFlightRef.current === owner) return;
+    accountFlightRef.current = owner;
+    const resumePush = owner.userId ? suspendPushNotificationRegistration(owner.userId) : () => {};
+    setAccountActionLoading(true);
+    try {
+      if (deletionRef.current?.owner === owner && deletionRef.current.deleted) {
+        const { error: signOutError } = await supabase.auth.signOut({ scope: "local" });
+        if (signOutError) throw signOutError;
+        if (isCurrent(owner)) router.replace("/auth");
+        return;
+      }
+      if (deletionRef.current?.owner !== owner || !deletionRef.current.cleaned) {
+        await checkedSession(owner);
+        await setLocationTrackingMode("while_using", owner.userId ?? undefined);
+        if (!isCurrent(owner)) return;
+        if (owner.userId) await removePushTokenForUser(owner.userId);
+        if (!isCurrent(owner)) return;
+        deletionRef.current = { owner, cleaned: true, deleted: false };
+        setDeletionStatus({ owner, deleted: false });
+      }
+      const session = await checkedSession(owner);
+      const { data, error: deleteError } = await supabase.functions.invoke("delete-account", {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!isCurrent(owner)) return;
+      if (deleteError) {
+        // A lost response may have followed a committed deletion. Only an explicit
+        // invalid-user/session result permits reset, never a network failure.
+        const verified = await supabase.auth.getUser(session.access_token);
+        if (!isCurrent(owner)) return;
+        if (verified.error && ["user_not_found", "session_not_found"].includes(verified.error.code ?? "")) {
+          const { error: signOutError } = await supabase.auth.signOut({ scope: "local" });
+          if (signOutError) throw signOutError;
+          if (isCurrent(owner)) router.replace("/auth");
+          return;
+        }
+        throw deleteError;
+      }
+      if (data?.deleted !== true) {
+        if (data?.code === "cleanup_pending") {
+          Alert.alert("Deletion in progress", "Your account is locked for deletion while uploaded media is removed. Choose Delete account again to continue cleanup. Your Apple subscription is not cancelled by deletion.");
+          return;
+        }
+        throw new Error("Deletion was not confirmed");
+      }
+      deletionRef.current = { owner, cleaned: true, deleted: true };
+      setDeletionStatus({ owner, deleted: true });
+      // The SDK may still make a logout request. Retry it independently if offline.
+      const { error: signOutError } = await supabase.auth.signOut({ scope: "local" });
+      if (signOutError) throw signOutError;
+      if (isCurrent(owner)) router.replace("/auth");
+    } catch {
+      if (isCurrent(owner)) Alert.alert(deletionRef.current?.owner === owner && deletionRef.current.deleted
+        ? "Account deleted; sign-out pending" : "Could not complete deletion",
+        deletionRef.current?.owner === owner && deletionRef.current.deleted
+          ? "Your account was deleted. Reconnect and choose Finish signing out. You do not need to repeat account or media deletion."
+          : "Check your connection and choose Delete account again to retry. If cleanup already started, the account remains locked until deletion completes. Apple subscriptions must be cancelled separately in your store settings.");
+    } finally {
+      if (isCurrent(owner) && deletionRef.current?.owner !== owner) resumePush();
+      if (accountFlightRef.current === owner) accountFlightRef.current = null;
+      if (isCurrent(owner)) setAccountActionLoading(false);
     }
   }
 
   function confirmDeleteAccount() {
+    const owner = identity;
+    if (accountFlightRef.current === owner) return;
     Alert.alert(
       "Delete account permanently?",
-      "This removes your profile, cars, meets, friendships, reports, and account data. This cannot be undone.",
+      "This permanently removes your account and uploaded media. Anonymized safety records may be retained. This cannot be undone. Deleting your account does NOT cancel an Apple subscription. Cancel separately in your store settings to stop future charges; cancellation is not required to delete your account.",
       [
         { text: "Cancel", style: "cancel" },
+        ...(Platform.OS === "ios" ? [{ text: "Manage subscriptions", onPress: () => {
+          void Linking.openURL("https://apps.apple.com/account/subscriptions").catch(() => {
+            if (isCurrent(owner)) Alert.alert("Open iPhone Settings", "Manage subscriptions under your Apple Account in Settings.");
+          });
+        } }] : []),
         {
           text: "Delete account",
           style: "destructive",
-          onPress: () => {
-            void (async () => {
-              setAccountActionLoading(true);
-              const { error: deleteError } = await supabase.rpc("delete_my_account");
-              if (deleteError) {
-                setAccountActionLoading(false);
-                Alert.alert("Could not delete account", deleteError.message);
-                return;
-              }
-              await supabase.auth.signOut();
-              setAccountActionLoading(false);
-              router.replace("/auth");
-            })();
-          },
+          onPress: () => { void deleteAccount(owner); },
         },
       ],
     );
@@ -825,7 +1011,7 @@ export default function EditProfileScreen() {
             onPress={() => {
               void saveProfile(true);
             }}
-            disabled={saving}
+            disabled={saving || (activeSection === "privacy" && (!homePrivacyLoaded || homePrivacyLoading))}
             style={[
               s.primaryBtn,
               s.sectionActionButton,
@@ -840,6 +1026,7 @@ export default function EditProfileScreen() {
           </Pressable>
           <Pressable
             onPress={cancelSectionEditing}
+            disabled={saving}
             style={[s.secondaryBtn, s.sectionActionButton]}
           >
             <Text style={s.secondaryBtnText}>Cancel</Text>
@@ -872,7 +1059,7 @@ export default function EditProfileScreen() {
             "privacy",
             "shield-lock-outline",
             "Privacy & Location",
-            `${locationVis || "everyone"} visibility${hasLocation ? ` - ${locationText}` : ""}`,
+            `${locationVis || "none"} visibility${hasLocation ? ` - ${locationText}` : ""}`,
           )}
           {renderSectionRow(
             "subscription",
@@ -1074,8 +1261,7 @@ export default function EditProfileScreen() {
           <View style={s.infoRow}>
             <Text style={s.label}>Social handles visibility</Text>
             <Text style={s.placeholderText}>
-              Handles appear on your profile and map card when saved. Leave a
-              handle blank to hide it.
+              Handles appear while the matching Premium access is active. Leave a handle blank to hide it.
             </Text>
           </View>
           <View style={s.field}>
@@ -1086,6 +1272,7 @@ export default function EditProfileScreen() {
                 return (
                   <Pressable
                     key={val}
+                    disabled={saving}
                     onPress={() => setLocationVis(val)}
                     style={[
                       s.locationOption,
@@ -1110,17 +1297,31 @@ export default function EditProfileScreen() {
             <Text style={[s.placeholderText, s.settingsHelperText]}>
               Hide your live location from non-friends around home. Friends can still see you normally.
             </Text>
+            {!homePrivacyLoaded ? (
+              <View>
+                {homePrivacyLoading ? <ActivityIndicator /> : null}
+                <Text style={s.homePrivacyError}>{homePrivacyError ?? "Loading saved privacy settings..."}</Text>
+                {!homePrivacyLoading ? <Pressable style={s.secondaryBtn} onPress={() => setPrivacyRetry((value) => value + 1)}>
+                  <Text style={s.secondaryBtnText}>Retry privacy settings</Text>
+                </Pressable> : null}
+              </View>
+            ) : null}
             <Pressable
+              testID="home-privacy-toggle"
+              accessibilityLabel="Home privacy zone"
               accessibilityRole="switch"
-              accessibilityState={{ checked: homePrivacyEnabled }}
+              accessibilityState={{ checked: homePrivacyEnabled, disabled: !homePrivacyLoaded || saving }}
+              disabled={!homePrivacyLoaded || saving}
               onPress={() => {
+                if (!homePrivacyLoaded || saving) return;
                 setHomePrivacyEnabled((enabled) => !enabled);
+                setHomePrivacyDirty(true);
                 setHomePrivacyError(null);
               }}
               style={[s.homePrivacyToggle, homePrivacyEnabled && s.homePrivacyToggleSelected]}
             >
               <Text style={[s.homePrivacyToggleText, homePrivacyEnabled && s.homePrivacyToggleTextSelected]}>
-                {homePrivacyEnabled ? "Enabled" : "Disabled"}
+                {!homePrivacyLoaded ? "Unavailable" : homePrivacyEnabled ? "Enabled" : "Disabled"}
               </Text>
             </Pressable>
             {homePrivacyEnabled ? (
@@ -1128,7 +1329,7 @@ export default function EditProfileScreen() {
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => void setHomePrivacyPin()}
-                  disabled={homePrivacyLoading}
+                  disabled={homePrivacyLoading || saving || !homePrivacyLoaded}
                   style={s.homePrivacyPinButton}
                 >
                   {homePrivacyLoading ? <ActivityIndicator color="#fff" /> : <MaterialCommunityIcons name="crosshairs-gps" size={18} color="#fff" />}
@@ -1145,7 +1346,11 @@ export default function EditProfileScreen() {
                   min={HOME_PRIVACY_MIN_MILES}
                   max={HOME_PRIVACY_MAX_MILES}
                   step={HOME_PRIVACY_STEP_MILES}
-                  onChange={setHomePrivacyRadiusMiles}
+                  onChange={(radius) => {
+                    if (!homePrivacyLoaded || saving) return;
+                    setHomePrivacyRadiusMiles(radius);
+                    setHomePrivacyDirty(true);
+                  }}
                 />
                 <Text style={s.homePrivacyRadiusValue}>
                   {homePrivacyRadiusMiles.toFixed(2)} mi ({(homePrivacyRadiusMiles * 1.60934).toFixed(2)} km)
@@ -1162,8 +1367,10 @@ export default function EditProfileScreen() {
                 return (
                   <Pressable
                     key={mode}
+                    testID={`location-tracking-${mode}`}
+                    accessibilityLabel={mode === "while_using" ? "Location tracking while using" : "Location tracking always"}
                     onPress={() => void chooseLocationTrackingMode(mode)}
-                    disabled={locationTrackingRequesting}
+                    disabled={locationTrackingRequesting || saving}
                     style={[
                       s.locationOption,
                       selected && s.locationOptionSelected,
@@ -1182,9 +1389,7 @@ export default function EditProfileScreen() {
               })}
             </View>
             <Text style={[s.placeholderText, s.settingsHelperText]}>
-              Always tracking lets friends see your fresh location while Cruizr
-              is closed. iOS may show a location indicator and you can change
-              this anytime in iPhone Settings.
+              Tracking changes apply when you tap Save. Always tracking can share fresh location while Cruizr is closed according to your visibility settings. iOS may show a location indicator. It ends when you sign out or start a new session.
             </Text>
             {locationTrackingError ? (
               <View style={s.locationPermissionCallout}>
@@ -1351,6 +1556,7 @@ export default function EditProfileScreen() {
   }
 
   function renderAccountSection() {
+    const deletionStarted = deletionStatus?.owner === identity;
     const renderAccountAction = (
       icon: ComponentProps<typeof MaterialCommunityIcons>["name"],
       title: string,
@@ -1405,6 +1611,18 @@ export default function EditProfileScreen() {
             () => router.push({ pathname: "/legal", params: { document: "terms", returnTo: "/edit-profile" } }),
           )}
           {renderAccountAction(
+            "help-circle-outline",
+            "Contact support",
+            support.supportUrl ? "Get help or make a privacy request." : "Support contact must be configured before release.",
+            () => {
+              if (!support.supportUrl) {
+                Alert.alert("Support is not configured", "A real Cruizr support contact must be configured before public release.");
+                return;
+              }
+              void Linking.openURL(support.supportUrl).catch(() => Alert.alert("Could not open support", "Please try again later."));
+            },
+          )}
+          {renderAccountAction(
             "download-outline",
             "Export my data",
             "Share a copy of the data tied to your account.",
@@ -1412,6 +1630,10 @@ export default function EditProfileScreen() {
           )}
         </View>
         <View style={s.signOutWrap}>
+          {deletionStarted ? <Text style={s.placeholderText}>
+            {deletionStatus.deleted ? "Your account is deleted. Finish signing out to clear this session."
+              : "Deletion cleanup has started. Continue deletion to finish removing your account, or finish signing out of this session."}
+          </Text> : null}
           {renderAccountAction(
             "delete-outline",
             "Delete account",
@@ -1421,7 +1643,7 @@ export default function EditProfileScreen() {
           )}
           {renderAccountAction(
             "logout",
-            signingOut ? "Signing out" : "Sign out",
+            signingOut ? "Signing out" : deletionStarted ? "Finish signing out" : "Sign out",
             "End this session on this device.",
             () => void handleSignOut(),
           )}

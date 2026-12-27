@@ -1,8 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Image } from "react-native";
+import { AppState, Image } from "react-native";
 import { supabase } from "../database/supabase";
 import { useUserAccount } from "./UserAccountProvider";
-import { hasPremiumMembership, hasSandboxAccess, type PremiumMembership } from "../features/billing/membershipAccess";
+import { hasPremiumMembership, hasSandboxAccess } from "../features/billing/membershipAccess";
 
 type LiveLoc = {
   user_id: string;
@@ -23,6 +23,8 @@ type Profile = {
   home_privacy_lat?: number | null;
   home_privacy_lng?: number | null;
   home_privacy_radius_m?: number | null;
+  home_privacy_loaded?: boolean;
+  home_privacy_error?: string | null;
   bio?: string | null;
   city?: string | null;
   state?: string | null;
@@ -78,6 +80,7 @@ type MapDataState = {
   meetAttendeeSummaryByMeetId: Record<string, MeetAttendeeSummary>;
   refresh: (uidOverride?: string | null) => Promise<void>;
   refreshMeets: (uidOverride?: string | null) => Promise<void>;
+  loadMeetById: (meetId: string, uidOverride?: string | null) => Promise<void>;
   setMyLiveLocation: (loc: LiveLoc) => void;
   myMarkerReady: boolean;
   setMyMarkerReady: (ready: boolean) => void;
@@ -98,6 +101,9 @@ type Owner = {
   meetSeq: number;
   discovery: Promise<void> | null;
   discoverySeq: number;
+  discoveryTimer: ReturnType<typeof setTimeout> | null;
+  lastDiscoveryAt: number;
+  requestedMeetIds: string[];
   profileSeq: Record<string, number>;
   channels: ReturnType<typeof supabase.channel>[];
 };
@@ -105,7 +111,7 @@ type Owner = {
 function newOwner(uid: string | null, epoch: number, sessionId: string | null = null): Owner {
   return { uid, sessionId, epoch, active: true, loaded: false, friends: [], blocks: [], full: null,
     fullDirty: false, meets: null, meetDirty: false, meetSeq: 0, discovery: null,
-    discoverySeq: 0, profileSeq: {}, channels: [] };
+    discoverySeq: 0, discoveryTimer: null, lastDiscoveryAt: 0, requestedMeetIds: [], profileSeq: {}, channels: [] };
 }
 
 const MapDataContext = createContext<MapDataState | null>(null);
@@ -158,6 +164,7 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
   const [meetAttendeeSummaryByMeetId, setMeetAttendeeSummaryByMeetId] = useState<Record<string, MeetAttendeeSummary>>({});
   const ownerRef = useRef(newOwner(null, 0));
   const currentUserLocationRef = useRef<LiveLoc | null>(null);
+  const foregroundRef = useRef(AppState?.currentState !== "background" && AppState?.currentState !== "inactive");
   const accessKey = JSON.stringify([sessionEpoch, account?.userId, accessScope,
     account?.sandboxAccess?.expiresAt, account?.membership]);
   const accessRef = useRef(accessKey);
@@ -175,45 +182,66 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
   const loadProfiles = useCallback(async (owner: Owner, requested: string[]) => {
     const uniq = [...new Set(requested)].filter((id) => !owner.blocks.includes(id));
     if (!uniq.length || !isCurrent(owner)) return;
+    const scope = accessRef.current;
     const tickets = Object.fromEntries(uniq.map((id) => [id, owner.profileSeq[id] = (owner.profileSeq[id] ?? 0) + 1]));
-    const [profiles, memberships, customizations, ownPrivacy] = await Promise.all([
-      supabase.from("profiles").select(profileColumns).in("id", uniq),
-      supabase.from("user_memberships")
-        .select("user_id, plan, status, provider, billing_provider, billing_environment, billing_entitlement_id, provider_product_id, current_period_end").in("user_id", uniq),
-      supabase.from("profile_customizations").select("user_id, accent_color").in("user_id", uniq),
+    const [profiles, presentations, ownPrivacy] = await Promise.all([
+      supabase.rpc("get_readable_profiles", { p_user_ids: uniq }).select(profileColumns),
+      supabase.rpc("get_profile_presentations", { p_user_ids: uniq }).then(
+        (result) => result, () => ({ data: null, error: { message: "Presentation unavailable." } })),
       owner.uid && uniq.includes(owner.uid)
         ? supabase.from("user_home_privacy").select(ownPrivacyColumns).eq("user_id", owner.uid)
+          .then((result) => result, () => ({ data: null, error: { message: "Home privacy unavailable." } }))
         : Promise.resolve({ data: [], error: null }),
     ]);
-    if (!isCurrent(owner)) return;
-    if (profiles.error) throw profiles.error;
-    const membershipById = new Map<string, PremiumMembership>((memberships.error ? [] : memberships.data ?? []).map((row) => [row.user_id, row]));
-    const colorById = new Map<string, string | null>((customizations.error ? [] : customizations.data ?? []).map((row) => [row.user_id, row.accent_color]));
+    if (!isCurrent(owner) || scope !== accessRef.current) return;
+    const presentationById = new Map<string, { is_active_premium: boolean; accent_color: string | null }>(
+      (presentations.error ? [] : presentations.data ?? []).map((row: any) => [row.user_id, row]));
     const ownPrivacyRow = (ownPrivacy.error ? [] : ownPrivacy.data ?? [])[0] as
       { lat?: number; lng?: number; radius_m?: number } | undefined;
-    const ownHomePrivacy = ownPrivacyRow ? {
-      home_privacy_lat: ownPrivacyRow.lat ?? null,
-      home_privacy_lng: ownPrivacyRow.lng ?? null,
-      home_privacy_radius_m: ownPrivacyRow.radius_m ?? null,
-    } : {};
+    const ownHomePrivacy = ownPrivacy.error ? {
+      home_privacy_loaded: false, home_privacy_error: ownPrivacy.error.message,
+    } : {
+      home_privacy_loaded: true, home_privacy_error: null,
+      home_privacy_lat: ownPrivacyRow?.lat ?? null,
+      home_privacy_lng: ownPrivacyRow?.lng ?? null,
+      home_privacy_radius_m: ownPrivacyRow?.radius_m ?? null,
+    };
+    if (profiles.error) {
+      setProfilesById((previous) => {
+        if (!isCurrent(owner) || !owner.uid || !uniq.includes(owner.uid) || tickets[owner.uid] !== owner.profileSeq[owner.uid]) return previous;
+        const cached = previous[owner.uid];
+        if (!cached) return previous;
+        return updateCache(previous, { [owner.uid]: { ...cached, ...ownHomePrivacy } });
+      });
+      throw profiles.error;
+    }
     const rows: Record<string, Profile> = {};
     const missing: string[] = [];
     uniq.forEach((id) => {
       if (tickets[id] !== owner.profileSeq[id] || owner.blocks.includes(id)) return;
       const profile = (profiles.data ?? []).find((p) => p.id === id);
       if (!profile) { missing.push(id); return; }
-      const membership = membershipById.get(id);
+      const presentation = presentationById.get(id);
       const ownAccount = id === owner.uid && accountRef.current?.userId === id ? accountRef.current : null;
-      // Bare plan/status cache fields are presentation, never verified access.
+      // Local access controls self styling, not server-readable editable fields.
       const premium = ownAccount
         ? hasPremiumMembership(ownAccount.membership) || hasSandboxAccess(ownAccount.sandboxAccess)
-        : !!membership && "provider" in membership && hasPremiumMembership(membership);
-      rows[id] = { ...profile, ...(id === owner.uid ? ownHomePrivacy : {}), membership_plan: membership?.plan ?? null,
-        membership_status: membership?.status ?? null, accent_color: colorById.get(id) ?? null,
+        : presentation?.is_active_premium === true;
+      rows[id] = { ...profile, ...(id === owner.uid ? ownHomePrivacy : {}),
+        accent_color: premium ? presentation?.accent_color ?? null : null,
+        ...(!premium && id !== owner.uid ? { instagram_handle: null, tiktok_handle: null, twitter_handle: null, snapchat_handle: null } : {}),
         is_active_premium: premium };
       if (profile.photo_url) void Image.prefetch(profile.photo_url).catch(() => {});
     });
-    setProfilesById((previous) => isCurrent(owner) ? updateCache(previous, rows, missing) : previous);
+    setProfilesById((previous) => {
+      if (!isCurrent(owner)) return previous;
+      // An unavailable privacy read is unknown, not a disabled zone. Retain only
+      // this owner's last known coordinates until an authoritative read succeeds.
+      if (owner.uid && rows[owner.uid] && ownPrivacy.error) rows[owner.uid] = {
+        ...previous[owner.uid], ...rows[owner.uid],
+      };
+      return updateCache(previous, rows, missing);
+    });
   }, [isCurrent]);
 
   const requestMeets = useCallback(function drainMeets(owner: Owner, invalidate = false): Promise<void> {
@@ -230,42 +258,70 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
         const ticket = ++owner.meetSeq;
         const scope = accessRef.current;
         try {
-          const [attendance, base, invitations] = await Promise.all([
-            supabase.from("meet_attendees").select("meet_id, status").eq("user_id", uid),
-            supabase.from("meets").select(meetColumns).or(`is_public.eq.true,created_by.eq.${uid}`)
-              .order("start_time", { ascending: true }).limit(100),
-            supabase.from("meet_invitations").select("meet_id").eq("invitee_id", uid).in("status", ["pending", "accepted"]),
+          const current = () => isCurrent(owner) && ticket === owner.meetSeq && scope === accessRef.current;
+          const now = new Date().toISOString();
+          const active: Meet[] = [];
+          // Each active window is independent of bounded relationship history.
+          // RLS decides which private meets are accessible, without known IDs.
+          for (const isPublic of [true, false]) {
+            for (let offset = 0; offset < 500 && current(); offset += 100) {
+              const page = await supabase.from("meets").select(meetColumns).eq("is_public", isPublic).eq("status", "upcoming")
+                .or(`end_time.gte.${now},and(end_time.is.null,start_time.gte.${now})`)
+                .order("start_time", { ascending: true }).order("id", { ascending: true }).range(offset, offset + 99);
+              if (page.error) throw page.error;
+              active.push(...(page.data ?? []) as Meet[]);
+              if ((page.data ?? []).length < 100) break;
+            }
+          }
+          if (!current()) continue;
+          const [attendance, owned, invitations] = await Promise.all([
+            supabase.from("meet_attendees").select("meet_id, status").eq("user_id", uid)
+              .order("updated_at", { ascending: false }).order("meet_id", { ascending: true }).range(0, 99),
+            supabase.from("meets").select(meetColumns).eq("created_by", uid)
+              .order("start_time", { ascending: false }).order("id", { ascending: true }).range(0, 99),
+            supabase.from("meet_invitations").select("meet_id").eq("invitee_id", uid).in("status", ["pending", "accepted"])
+              .order("created_at", { ascending: false }).order("meet_id", { ascending: true }).range(0, 99),
           ]);
           if (!isCurrent(owner)) return;
           if (ticket !== owner.meetSeq || scope !== accessRef.current) continue;
           if (attendance.error) throw attendance.error;
-          if (base.error) throw base.error;
+          if (owned.error) throw owned.error;
           if (invitations.error) throw invitations.error;
-          const extraIds = [...new Set([...(attendance.data ?? []).map((r) => r.meet_id), ...(invitations.data ?? []).map((r) => r.meet_id)])];
-          let extra: Meet[] = [];
-          if (extraIds.length) {
-            const result = await supabase.from("meets").select(meetColumns).in("id", extraIds);
-            if (!isCurrent(owner)) return;
-            if (ticket !== owner.meetSeq || scope !== accessRef.current) continue;
+          const extraIds = [...new Set([...owner.requestedMeetIds, ...(attendance.data ?? []).map((r) => r.meet_id), ...(invitations.data ?? []).map((r) => r.meet_id)])];
+          const extra: Meet[] = [];
+          for (let start = 0; start < extraIds.length && current(); start += 100) {
+            const result = await supabase.from("meets").select(meetColumns).in("id", extraIds.slice(start, start + 100));
+            if (!current()) break;
             if (result.error) throw result.error;
-            extra = (result.data ?? []) as Meet[];
+            extra.push(...(result.data ?? []) as Meet[]);
           }
-          const merged = [...new Map([...(base.data ?? []) as Meet[], ...extra].map((row) => [row.id, row])).values()]
-            .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time));
+          if (!current()) continue;
+          const merged = [...new Map([...active, ...(owned.data ?? []) as Meet[], ...extra].map((row) => [row.id, row])).values()]
+            .filter((row) => !owner.blocks.includes(row.created_by))
+            .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time) || a.id.localeCompare(b.id));
           const summaries: Record<string, MeetAttendeeSummary> = {};
-          if (merged.length) {
-            const result = await supabase.from("meet_attendees").select("meet_id, status").in("meet_id", merged.map((m) => m.id));
-            if (result.error) throw result.error;
-            (result.data ?? []).forEach((row) => {
-              const summary = summaries[row.meet_id] ??= { going: 0, interested: 0 };
-              if (row.status === "going") summary.going++;
-              if (row.status === "interested") summary.interested++;
-            });
+          const ownAttendance = Object.fromEntries((attendance.data ?? []).map((row) => [row.meet_id, row.status]));
+          // Bound ID filters as well as row pages so large active windows do not
+          // exceed request URL limits or truncate attendance totals.
+          for (let start = 0; start < merged.length && current(); start += 100) {
+            const meetIds = merged.slice(start, start + 100).map((meet) => meet.id);
+            for (let offset = 0; current(); offset += 500) {
+              const result = await supabase.from("meet_attendees").select("meet_id, user_id, status").in("meet_id", meetIds)
+                .order("meet_id", { ascending: true }).order("user_id", { ascending: true }).range(offset, offset + 499);
+              if (result.error) throw result.error;
+              (result.data ?? []).forEach((row) => {
+                if (row.user_id === uid) ownAttendance[row.meet_id] = row.status;
+                const summary = summaries[row.meet_id] ??= { going: 0, interested: 0 };
+                if (row.status === "going") summary.going++;
+                if (row.status === "interested") summary.interested++;
+              });
+              if ((result.data ?? []).length < 500) break;
+            }
           }
           if (!isCurrent(owner) || ticket !== owner.meetSeq || scope !== accessRef.current) continue;
           setMeets(merged);
           setMeetsAccessKey(scope);
-          setMyMeetAttendanceByMeetId(Object.fromEntries((attendance.data ?? []).map((row) => [row.meet_id, row.status])));
+          setMyMeetAttendanceByMeetId(ownAttendance);
           setMeetAttendeeSummaryByMeetId(summaries);
         } catch (failure) {
           if (isCurrent(owner) && ticket === owner.meetSeq && scope === accessRef.current) throw failure;
@@ -279,7 +335,21 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
     return task;
   }, [isCurrent]);
 
-  const discover = useCallback((owner: Owner): Promise<void> => {
+  const discover = useCallback(function discover(owner: Owner): Promise<void> {
+    if (!isCurrent(owner) || !foregroundRef.current) return Promise.resolve();
+    const wait = owner.lastDiscoveryAt + 5000 - Date.now();
+    if (wait > 0) {
+      if (!owner.discoveryTimer) {
+        owner.discoveryTimer = setTimeout(() => {
+          owner.discoveryTimer = null;
+          void discover(owner).catch((failure) => {
+            if (isCurrent(owner)) setError((failure as { message?: string })?.message ?? "Discovery unavailable.");
+          });
+        }, wait);
+        (owner.discoveryTimer as any).unref?.();
+      }
+      return owner.discovery ?? Promise.resolve();
+    }
     owner.discoverySeq++;
     if (owner.discovery) return owner.discovery;
     const task = Promise.resolve().then(async () => {
@@ -287,7 +357,8 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
       do {
         ticket = owner.discoverySeq;
         const location = currentUserLocationRef.current;
-        if (!isCurrent(owner) || !location || location.user_id !== owner.uid) return;
+        if (!isCurrent(owner) || !foregroundRef.current || !location || location.user_id !== owner.uid) return;
+        owner.lastDiscoveryAt = Date.now();
         const result = await supabase.rpc("get_nearby_public_locations", {
           p_lat: location.lat, p_lng: location.lng, p_radius_m: PUBLIC_DISCOVERY_RADIUS_METERS,
         });
@@ -303,6 +374,8 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
         setIds([...keep]);
         setLocationsById((previous) => isCurrent(owner)
           ? updateCache(previous, rows, Object.keys(previous).filter((id) => !keep.has(id))) : previous);
+        setProfilesById((previous) => isCurrent(owner)
+          ? updateCache(previous, {}, Object.keys(previous).filter((id) => !keep.has(id))) : previous);
         await loadProfiles(owner, Object.keys(rows));
       } while (isCurrent(owner) && ticket !== owner.discoverySeq);
     }).finally(() => { owner.discovery = null; });
@@ -381,11 +454,31 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
     try { return requestMeets(checkedOwner(uidOverride), true); } catch (failure) { return Promise.reject(failure); }
   }, [checkedOwner, requestMeets]);
 
+  const loadMeetById = useCallback(async (meetId: string, uidOverride?: string | null): Promise<void> => {
+    const owner = checkedOwner(uidOverride);
+    if (!meetId || !owner.uid) return;
+    const scope = accessRef.current;
+    owner.requestedMeetIds = [...owner.requestedMeetIds.filter((id) => id !== meetId), meetId].slice(-10);
+    const result = await supabase.from("meets").select(meetColumns).eq("id", meetId).range(0, 0);
+    if (!isCurrent(owner) || scope !== accessRef.current) return;
+    if (result.error) throw result.error;
+    const row = (result.data ?? [])[0] as Meet | undefined;
+    setMeets((previous) => {
+      if (!isCurrent(owner)) return previous;
+      const remaining = previous.filter((meet) => meet.id !== meetId);
+      return (row && !owner.blocks.includes(row.created_by) ? [...remaining, row] : remaining)
+        .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time) || a.id.localeCompare(b.id));
+    });
+    // Reconcile attendance and summaries using the same session-owned drain.
+    await requestMeets(owner, true);
+  }, [checkedOwner, isCurrent, requestMeets]);
+
   useEffect(() => {
     let stopped = false;
     let receivedEvent = false;
     function release(owner: Owner) {
       owner.active = false;
+      if (owner.discoveryTimer) clearTimeout(owner.discoveryTimer);
       owner.channels.splice(0).forEach((channel) => { void supabase.removeChannel(channel).catch(() => {}); });
     }
     function accept(session: { user: { id: string; email?: string | null }; access_token?: string } | null) {
@@ -429,6 +522,52 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const owner = ownerRef.current;
     if (!authHydrated || !owner.uid) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = (invalidate = false) => {
+      if (stopped || !isCurrent(owner) || !foregroundRef.current) return;
+      void discover(owner).catch((failure) => reportError(owner, failure));
+      void requestMeets(owner, invalidate).catch((failure) => reportError(owner, failure));
+      timer = setTimeout(poll, 30000);
+      (timer as any).unref?.();
+    };
+    const subscription = AppState?.addEventListener("change", (state) => {
+      const active = state === "active";
+      if (active === foregroundRef.current) return;
+      foregroundRef.current = active;
+      clearTimeout(timer);
+      if (owner.discoveryTimer) { clearTimeout(owner.discoveryTimer); owner.discoveryTimer = null; }
+      if (foregroundRef.current) poll(true);
+    });
+    poll();
+    return () => { stopped = true; clearTimeout(timer); subscription?.remove(); };
+  }, [authHydrated, sessionEpoch, discover, isCurrent, reportError, requestMeets]);
+
+  useEffect(() => {
+    const owner = ownerRef.current;
+    if (!authHydrated || !owner.uid) return;
+    const strangers = Object.values(locationsById).filter((loc) => loc.user_id !== owner.uid && !friendIds.includes(loc.user_id));
+    if (!strangers.length) return;
+    const expiresAt = (loc: LiveLoc) => {
+      const timestamp = Date.parse(loc.updated_at ?? "");
+      return Number.isFinite(timestamp) ? timestamp + 120000 : 0;
+    };
+    const prune = () => {
+      if (!isCurrent(owner)) return;
+      const expired = strangers.filter((loc) => !owner.friends.includes(loc.user_id) && expiresAt(loc) <= Date.now()).map((loc) => loc.user_id);
+      if (!expired.length) return;
+      setLocationsById((previous) => updateCache(previous, {}, expired.filter((id) => previous[id] && expiresAt(previous[id]) <= Date.now())));
+      setProfilesById((previous) => updateCache(previous, {}, expired));
+      setIds((previous) => previous.filter((id) => !expired.includes(id)));
+    };
+    const timer = setTimeout(prune, Math.max(0, Math.min(...strangers.map(expiresAt)) - Date.now()));
+    (timer as any).unref?.();
+    return () => clearTimeout(timer);
+  }, [authHydrated, sessionEpoch, locationsById, friendIds, isCurrent]);
+
+  useEffect(() => {
+    const owner = ownerRef.current;
+    if (!authHydrated || !owner.uid) return;
     const snapshot = () => {
       if (!isCurrent(owner)) return;
       owner.fullDirty = true;
@@ -463,7 +602,12 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
         if (self) void discover(owner).catch((failure) => reportError(owner, failure));
         else void loadProfiles(owner, [row.user_id]).catch((failure) => reportError(owner, failure));
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "meets" }, meetChanged)
+      .on("postgres_changes", { event: "*", schema: "public", table: "meets" }, (payload) => {
+        if (!isCurrent(owner)) return;
+        const removedId = payload.eventType === "DELETE" ? (payload.old as { id?: string }).id : null;
+        if (removedId) setMeets((previous) => previous.filter((meet) => meet.id !== removedId));
+        meetChanged();
+      })
       .on("postgres_changes", { event: "*", schema: "public", table: "meet_attendees" }, meetChanged)
       .on("postgres_changes", { event: "*", schema: "public", table: "meet_invitations" }, meetChanged)
       .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, snapshot)
@@ -484,7 +628,8 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
     // including the host's ability to read its own expired sandbox meets.
     setMeets((previous) => previous.filter((meet) => !meet.is_sandbox || meet.created_by === owner.uid));
     void requestMeets(owner, true).catch((failure) => reportError(owner, failure));
-    if (owner.loaded) void loadProfiles(owner, [owner.uid, ...owner.friends]).catch((failure) => reportError(owner, failure));
+    if (owner.full) owner.fullDirty = true;
+    else if (owner.loaded) void loadProfiles(owner, [owner.uid, ...owner.friends]).catch((failure) => reportError(owner, failure));
   }, [accessKey, authHydrated, isCurrent, loadProfiles, reportError, requestMeets]);
 
   const setMyLiveLocation = useCallback((loc: LiveLoc) => {
@@ -506,10 +651,10 @@ export function MapDataProvider({ children }: { children: React.ReactNode }) {
       friendIds, blockedUserIds, ids, profilesById, locationsById, meets: visibleMeets,
       myMeetAttendanceByMeetId: Object.fromEntries(Object.entries(myMeetAttendanceByMeetId).filter(([id]) => visibleIds.has(id))),
       meetAttendeeSummaryByMeetId: Object.fromEntries(Object.entries(meetAttendeeSummaryByMeetId).filter(([id]) => visibleIds.has(id))),
-      refresh, refreshMeets, setMyLiveLocation, myMarkerReady, setMyMarkerReady };
+      refresh, refreshMeets, loadMeetById, setMyLiveLocation, myMarkerReady, setMyMarkerReady };
   }, [authHydrated, sessionEpoch, myEmail, loading, friendsLoaded, error, myUserId, friendIds,
     blockedUserIds, ids, profilesById, locationsById, meets, meetsAccessKey, accessKey,
-    myMeetAttendanceByMeetId, meetAttendeeSummaryByMeetId, refresh, refreshMeets,
+    myMeetAttendanceByMeetId, meetAttendeeSummaryByMeetId, refresh, refreshMeets, loadMeetById,
     setMyLiveLocation, myMarkerReady, setMyMarkerReady]);
 
   return <MapDataContext.Provider value={value}>{children}</MapDataContext.Provider>;

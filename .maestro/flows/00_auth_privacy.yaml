@@ -1,0 +1,24 @@
+appId: com.ezraaillet.cruizr
+name: Authentication and privacy defaults
+env:
+  E2E_EMAIL: ${E2E_FREE_EMAIL}
+  E2E_PASSWORD: ${E2E_FREE_PASSWORD}
+---
+- launchApp:
+    clearState: true
+    permissions:
+      location: inuse
+      notifications: deny
+- assertVisible: "Cruizr"
+- runFlow: ../helpers/login.yaml
+- tapOn: ".*Profile.*"
+- tapOn: "Edit profile"
+- tapOn: "Open Privacy & Location settings"
+- assertVisible: "nobody"
+- tapOn: "friends"
+- scrollUntilVisible:
+    element:
+      text: "Save"
+    direction: DOWN
+- tapOn: "Save"
+- assertVisible: "Open Privacy & Location settings"

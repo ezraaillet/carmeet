@@ -252,7 +252,9 @@ Account moderation statuses are `active`, `warned`, `suspended`, and `banned`.
 ### Account management RPCs
 
 - `export_my_account_data()` returns the authenticated user's export bundle.
-- `delete_my_account()` permanently deletes the authenticated user's account and owned data.
+- `delete_my_account()` is the legacy authenticated SQL entry point. After migration
+  1820 it refuses deletion while owned Storage objects remain; clients with media
+  must use the authenticated `delete-account` Edge workflow described below.
 
 ## RPCs Used By App Code
 
@@ -311,3 +313,161 @@ user and accepted friends. Friend locations may be stale and are rendered as off
 ## Baseline
 
 The authoritative baseline schema is committed under `supabase/migrations/20260726000000_baseline_current_remote_schema.sql`.
+
+## Release Safety Follow-up (1820 and 1821)
+
+This section describes the combined source contract of
+`20260818200000_release_safety.sql` and `20260818210000_push_delivery.sql`, not a
+claim that either has been deployed. Apply prerequisites, including home privacy
+migration 1819, and both migrations before the matching Edge/client
+release. See [`../docs/APP_STORE_RELEASE.md`](../docs/APP_STORE_RELEASE.md) for
+migration-first rollout, old-worker quiescence and acceptance requirements.
+
+### Social, Meet and Moderation Authorization
+
+- `is_active_account_session()` requires an existing authenticated Auth user who
+  is neither restricted nor marked for deletion. Moderator checks, safe profile
+  reads, public discovery and guarded meet/social writes use this gate. The
+  internal `billing_private.account_deletion_started(uuid)` honors both 1820's
+  requests and 1821's locks, including cleanup begun before 1821. These follow-ups
+  do not rewrite manual/production memberships or promote sandbox grants/resources.
+- `friendships` insert/update/truncate and `friend_requests` update/truncate are
+  revoked from client roles. Request inserts require a non-null authenticated
+  sender, a different recipient, pending status and the block/restriction gates.
+  Recipient-only `accept_friend_request` / `reject_friend_request` lock pending
+  requests and reject forged/null/blocked requests. Acceptance also checks both
+  accounts' restriction state. Clients cannot directly manufacture friendships.
+- `meets.moderation_removed boolean NOT NULL DEFAULT false` is moderator-owned.
+  Historical `remove_meet` audit evidence is backfilled without reclassifying
+  ordinary cancellations. Restrictive meet/attendee policies and the existing
+  sandbox-aware wrappers hide removed/restricted-host/blocked-host resources;
+  an ordinary host cannot undo a moderator removal.
+- Private invitations require the actual private-meet parent host. Retained
+  forged invitations no longer confer access; a genuine host invite or valid link
+  redemption can repair their inviter. Meet child parent/owner/token identities
+  cannot be reparented. `meet_invitations.approved_at timestamptz` records host
+  approval, is backfilled for genuine previously approved guests, and is cleared
+  on pending/declined/revoked status. Private RSVP requires accepted host approval;
+  capacity checks serialize on the parent meet row.
+- Restricted accounts cannot mutate profiles/cars via the new guards and are
+  hidden from other users' profile/car/customization/location reads. The nearby
+  public location RPC also excludes restricted users. Owners retain permitted
+  self reads. Existing paid/sandbox gates remain authoritative.
+- Report uniqueness now applies to **pending** reports per reporter/target, so a
+  resolved report does not permanently prevent another report. Report reporter
+  and target references may become null on deletion. `moderation_actions.admin_id`
+  and `moderation_appeals.user_id` may also become null; evidence is retained.
+  Reviewing an archived appeal cannot notify or reinstate a deleted user.
+
+### Safe Profile Presentation
+
+- `profiles.social_handles_sandbox text[] NOT NULL DEFAULT '{}'` is a server-owned
+  list of sandbox-scoped handle field names, not a single flag for the profile.
+  Adding/changing nonempty social handles requires verified production or sandbox
+  Premium. Unchanged legacy handles and clearing handles remain allowed after
+  expiry. Scope is tracked independently for Instagram, TikTok, YouTube, Twitter
+  and Snapchat; editing one does not reclassify unchanged handles. Sandbox edits
+  do not become production paid content.
+- Authenticated `get_profile_presentations(p_user_ids uuid[])` is security-invoker
+  and returns only `user_id`, `is_active_premium`, `accent_color`, subject to
+  profile/customization RLS, current entitlement, restriction and sandbox cohort
+  rules. It does not expose membership rows or billing metadata.
+- Authenticated `get_readable_profiles(p_user_ids uuid[])` is security-invoker and
+  returns RLS-readable profiles with social handles nulled when the corresponding
+  production/sandbox access is not valid. These RPCs do not broaden direct profile
+  read policies; callers should not mistake UI presentation for authorization.
+
+### Account Deletion and Storage Bytes
+
+`delete-account` is a POST Edge endpoint with gateway `verify_jwt=false` and
+mandatory handler-side `auth.getUser(bearer)` verification. Identity comes only
+from that verified session. No body is required and a body user ID is ignored.
+
+The service-only RPC sequence is:
+
+1. `begin_account_deletion(p_user_id uuid)` locks the Auth row and installs the
+   durable upload guard. Migration 1820 introduced `account_deletion_requests`;
+   migration 1821 replaces this RPC to write `account_deletion_locks(user_id,
+   started_at)`. Both tables remain internal/RLS-protected and cascade with Auth
+   deletion. New calls write the latter; the combined guards still honor earlier
+   requests as well as locks.
+1. `list_account_storage_objects(p_user_id uuid, p_limit integer DEFAULT 100)`
+   returns `bucket_id`, `name`, ordered across buckets with a maximum page of 100,
+   matching either `owner` or UUID `owner_id` (case-insensitively). The handler
+   repeatedly removes the first page through the Storage API, which deletes bytes
+   as well as metadata. SQL enumeration is not a Storage byte deletion operation.
+1. `delete_account_data(p_user_id uuid)` rechecks absence of owned objects and
+   deletes the Auth user. Auth/profile deletion triggers refuse to bypass owned
+   Storage cleanup. Storage metadata guards serialize with Auth ownership and
+   reject new uploads for deleted/deleting UUID owners.
+
+The handler bounds calls/work and returns `{ deleted: true }` only after final SQL
+success. HTTP 202 `{ deleted: false, retryable: true, code: 'cleanup_pending' }`
+and HTTP 503 `account_deletion_failed` require retry, not success UI. A locked
+account can retry after partial cleanup. Legacy `delete_my_account()` remains
+authenticated, but objects require the Edge cleanup first. Unowned/shared files,
+cached copies, logs, billing/provider records and backup retention require separate
+operational/legal policy; the RPC is not a promise of immediate total erasure.
+
+### Durable Push Delivery
+
+- `notification_events` adds `delivery_state` and `delivery_initialized` without
+  deleting inbox history. Event states are `pending`, `processing`, `delivered`,
+  `no_tokens`, `error`, `exhausted`, `unknown`. Historical sent rows are backfilled
+  delivered; legacy unsent events with at least five attempts become exhausted.
+- Service-only `push_delivery_jobs` snapshots each event/token pair uniquely.
+  It stores recipient, token, state, send/receipt attempts, ticket ID, due time,
+  receipt deadline, worker lease and last error. Job states are `pending`, `retry`,
+  `sending`, `receipt`, `checking`, `delivered`, `error`, `exhausted`, `unknown`.
+- Service-only `claim_push_jobs(p_worker uuid, p_kind text, p_limit integer DEFAULT
+  100)`, `finish_push_job(...)`, `finish_push_jobs(p_worker uuid, p_results jsonb)`
+  and `refresh_push_event(p_event_id uuid)` own transitions. Claims use row locks,
+  skip-locked selection, 90-second leases and worker fencing. Send attempts cap at
+  five; receipts at 20 with a 24-hour deadline and 15-minute check intervals.
+- Expo send tickets enter receipt polling, not delivered state. Ambiguous sends or
+  expired sending leases become `unknown`, never blindly auto-resend. Expired
+  checking leases can resume receipt polling. `DeviceNotRegistered` disables the
+  matching recipient's token. Event `sent_at` is set only for delivered/no-token
+  terminal aggregation, not simply ticket/HTTP acceptance. Provider delivery does
+  not mean the user opened or saw the push.
+- `push_tokens.ownership_revision bigint NOT NULL DEFAULT 0` supports authenticated
+  `register_push_token(p_token text, p_platform text, p_revision bigint,
+  p_enabled boolean DEFAULT true)`. A strictly newer revision fences account
+  transfers; a caller cannot disable another owner's token. Existing direct row
+  RLS does not allow overwriting another user's token. The worker rechecks token
+  ownership/enabled state before sending a claimed job.
+- The Edge worker preserves the server-only service-role bearer requirement,
+  handles receipt and send claims per invocation, and stamps the verified queue
+  recipient into push routing data. The matching client suppresses foreground
+  display/routing for a different session recipient. Old and new workers must
+  never drain the queue concurrently; cron must continue running afterward to
+  resolve receipts.
+
+### Location Defaults and Home Privacy
+
+New minimal profiles initialized by the current client use
+`location_visibility='none'`; this does not rewrite existing profiles or establish
+a changed SQL default. Precise foreground collection/publication and sharing are
+separate choices. Accepted friends may see last-known positions under visibility
+and blocking rules. Migration 1819's owner-only `user_home_privacy` excludes nearby
+public discovery inside the configured radius, not all friend visibility. Turning
+off background tracking alone does not delete stored positions.
+
+The map provider represents failed/rejected own-home reads as unknown
+(`home_privacy_loaded=false` plus an error), not as a disabled zone. It retains
+only that session owner's last known coordinates until a successful authoritative
+read; a successful empty result clears them. These are client cache fields, not
+columns on `profiles` or permission to read another user's home pin.
+
+Map cache ownership and foreground GPS work follow the authenticated user and
+session epoch, including a new session for the same user. Old requests/watches
+cannot populate the new session; an ordinary token refresh within the same session
+does not reset the map. Always consent is persisted locally as a versioned record
+bound to both user ID and Auth session ID, not as a database setting or reusable
+global `always` flag. Legacy unscoped preferences do not enable tracking.
+Sign-out/account or session changes revoke consent, abort old work and stop the
+native task; a new session must explicitly opt in again. Background dispatch
+verifies the session and consent, pins the checked bearer and uses cancellation.
+Verify native stop/restart, headless delivery and sign-out/account switching on a
+physical device separately; source-level fencing alone is not native execution
+acceptance.

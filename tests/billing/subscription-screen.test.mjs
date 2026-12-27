@@ -94,6 +94,7 @@ function fixture(options = {}) {
       }];
     },
     useMemo: memo,
+    useRef(initial) { const slot = index++; return hooks[slot] ??= { current: initial }; },
     useCallback: (callback, deps) => memo(() => callback, deps),
     useEffect(callback, deps) {
       const slot = index++;
@@ -130,6 +131,7 @@ function fixture(options = {}) {
     '@/components/CarManager': { default: () => null, __esModule: true },
     '@/features/location/locationTracking': { getLocationTrackingMode: async () => 'while_using' },
     '@/features/notifications/pushNotifications': {},
+    '@/features/support/supportLinks': { getSupportLinks: () => ({ supportUrl: null }) },
     '@/features/billing/premiumFeatures': premiumFeatures,
     '@/features/billing/purchaseFlow': {
       ...purchaseFlow,

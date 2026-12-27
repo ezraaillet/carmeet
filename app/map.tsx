@@ -6,6 +6,7 @@ import {
   Alert,
   Animated,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   PanResponder,
   Platform,
@@ -421,6 +422,8 @@ export default function MapScreen() {
   const isProgrammaticCameraMoveRef = useRef(false);
   const selectedMeetIdRef = useRef<string | null>(null);
   const selectedUserIdRef = useRef<string | null>(null);
+  const consumedMeetFocusRef = useRef<string | null>(null);
+  const consumedUserFocusRef = useRef<string | null>(null);
   const markerCardCacheRef = useRef(new Map<string, MarkerCardCacheEntry>());
   const { height: screenHeight, width: screenWidth } = useWindowDimensions();
   const collapsedSheetHeight = Math.round(screenHeight * 0.33);
@@ -454,6 +457,7 @@ export default function MapScreen() {
     meetAttendeeSummaryByMeetId,
     refresh,
     refreshMeets,
+    loadMeetById,
     loading: mapDataLoading,
     error: mapDataError,
     setMyLiveLocation,
@@ -481,6 +485,7 @@ export default function MapScreen() {
   const [gotFix, setGotFix] = useState(false);
   const [myMarkerRendered, setMyMarkerRendered] = useState(false);
   const [mapReady, setMapReady] = useState(false);
+  const [markerClock, setMarkerClock] = useState(Date.now);
 
   const [region, setRegion] = useState<Region>(INITIAL_MAP_REGION);
   const [myLocationForMarker, setMyLocationForMarker] =
@@ -632,6 +637,8 @@ export default function MapScreen() {
     selectedMeetIdRef.current = null;
     hasUserMovedMapRef.current = false;
     isProgrammaticCameraMoveRef.current = false;
+    consumedMeetFocusRef.current = null;
+    consumedUserFocusRef.current = null;
     setLocalIdentity(renderIdentity);
   }, [localIdentity, renderIdentity]);
 
@@ -881,6 +888,19 @@ export default function MapScreen() {
   );
   const effectiveMyUserId = myUserId;
 
+  useEffect(() => {
+    if (isMapFocused) setMarkerClock(Date.now());
+  }, [isMapFocused]);
+
+  useEffect(() => {
+    if (!isMapFocused) return;
+    const strangers = Object.values(locationsById).filter((loc) => loc.user_id !== myUserId && !friendIds.includes(loc.user_id));
+    const expirations = strangers.map((loc) => Date.parse(loc.updated_at ?? "") + 120000).filter((time) => time > Date.now());
+    if (!expirations.length) return;
+    const timer = setTimeout(() => setMarkerClock(Date.now()), Math.max(1, Math.min(...expirations) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [isMapFocused, locationsById, friendIds, myUserId, markerClock]);
+
   const sourceLocations = useMemo(
     () =>
       Object.values(locationsById).filter(
@@ -909,6 +929,7 @@ export default function MapScreen() {
   }, [region.latitude, region.longitude, sourceLocations]);
 
   const mapMarkers = useMemo(() => {
+    const now = Math.max(markerClock, Date.now());
     const nearbyThresholdMeters = Math.max(
       20,
       Math.min(120, 40 * (region.latitudeDelta / 0.05)),
@@ -945,7 +966,7 @@ export default function MapScreen() {
           return true;
         }
 
-        if (!myLocation) return false;
+        if (!myLocation || !(Date.parse(loc.updated_at ?? "") + 120000 > now)) return false;
         const profile = profilesById[loc.user_id];
         if (!isPubliclyDiscoverableProfile(profile)) return false;
 
@@ -1081,6 +1102,7 @@ export default function MapScreen() {
     focusedClusterKey,
     shouldShowClusters,
     sourceLocations,
+    markerClock,
   ]);
 
   useEffect(() => {
@@ -1201,20 +1223,29 @@ export default function MapScreen() {
   }, [meets]);
 
   useEffect(() => {
+    if (!identityReady || !myUserId || typeof params.focusMeetId !== "string" || !params.focusMeetId) return;
+    let cancelled = false;
+    void loadMeetById(params.focusMeetId, myUserId).catch(() => {
+      if (!cancelled && identityRef.current === renderIdentity) setMeetRefreshError("Could not load the requested meet. Try opening it again.");
+    });
+    return () => { cancelled = true; };
+  }, [identityReady, myUserId, params.focusMeetId, loadMeetById, renderIdentity]);
+
+  useEffect(() => {
     const focusMeetId = params.focusMeetId;
+    if (!focusMeetId) { consumedMeetFocusRef.current = null; return; }
     if (
+      !identityReady || !mapReady ||
       !focusMeetId ||
       typeof focusMeetId !== "string" ||
-      meetMarkers.length === 0
+      consumedMeetFocusRef.current === focusMeetId
     )
       return;
 
-    const fallbackLatitude = Number(params.latitude);
-    const fallbackLongitude = Number(params.longitude);
-
     const requestedMeet = meetMarkers.find((meet) => meet.id === focusMeetId);
-    const targetLatitude = requestedMeet?.latitude ?? fallbackLatitude;
-    const targetLongitude = requestedMeet?.longitude ?? fallbackLongitude;
+    if (!requestedMeet) return;
+    const targetLatitude = requestedMeet.latitude;
+    const targetLongitude = requestedMeet.longitude;
 
     if (!Number.isFinite(targetLatitude) || !Number.isFinite(targetLongitude))
       return;
@@ -1228,6 +1259,8 @@ export default function MapScreen() {
 
     if (!mapRef.current) return;
 
+    consumedMeetFocusRef.current = focusMeetId;
+    router.setParams?.({ focusMeetId: undefined, latitude: undefined, longitude: undefined });
     isProgrammaticCameraMoveRef.current = true;
     mapRef.current.animateToRegion(
       {
@@ -1238,7 +1271,7 @@ export default function MapScreen() {
       },
       700,
     );
-  }, [meetMarkers, params.focusMeetId, params.latitude, params.longitude]);
+  }, [identityReady, mapReady, meetMarkers, params.focusMeetId, router]);
 
   const userMarkerItems = useMemo(
     () =>
@@ -1515,14 +1548,18 @@ export default function MapScreen() {
       setAttendeeListError(null);
 
       try {
-          const { data: attendanceRows, error: attendanceError } = await supabase
+        const attendanceRows: { user_id: string; status: string; updated_at: string | null }[] = [];
+        for (let offset = 0; current(); offset += 500) {
+          const { data, error: attendanceError } = await supabase
             .from("meet_attendees")
             .select("user_id, status, updated_at")
             .eq("meet_id", meetId)
-            .order("updated_at", { ascending: false });
+            .order("updated_at", { ascending: false }).order("user_id", { ascending: true }).range(offset, offset + 499);
+          if (attendanceError) throw attendanceError;
+          attendanceRows.push(...(data ?? []));
+          if ((data ?? []).length < 500) break;
+        }
         if (!current()) return;
-
-        if (attendanceError) throw attendanceError;
 
         const validAttendanceRows = (attendanceRows ?? []).filter(
           (row): row is {
@@ -1544,74 +1581,32 @@ export default function MapScreen() {
           return;
         }
 
-        const [profileResult, membershipResult, customizationResult] =
+        const [profileResult, presentationResult] =
           await Promise.all([
             supabase
-              .from("profiles")
+              .rpc("get_readable_profiles", { p_user_ids: attendeeUserIds })
               .select(
                 "id, username, display_name, photo_url, profile_visibility, location_visibility, bio, city, state, instagram_handle, tiktok_handle, twitter_handle, snapchat_handle, onboarded",
-              )
-              .in("id", attendeeUserIds),
-            supabase
-              .from("user_memberships")
-              .select("user_id, plan, status")
-              .in("user_id", attendeeUserIds),
-            supabase
-              .from("profile_customizations")
-              .select("user_id, accent_color")
-              .in("user_id", attendeeUserIds),
+              ),
+            supabase.rpc("get_profile_presentations", { p_user_ids: attendeeUserIds }),
           ]);
 
         if (!current()) return;
         if (profileResult.error) throw profileResult.error;
 
-        if (membershipResult.error) {
-          console.warn(
-            "Meet attendee membership load failed:",
-            membershipResult.error.message,
-          );
-        }
-
-        if (customizationResult.error) {
-          console.warn(
-            "Meet attendee customization load failed:",
-            customizationResult.error.message,
-          );
-        }
-
-        const membershipByUserId = new Map<
-          string,
-          { plan: string | null; status: string | null }
-        >();
-        (membershipResult.error ? [] : membershipResult.data ?? []).forEach(
-          (row: any) => {
-            membershipByUserId.set(row.user_id, {
-              plan: row.plan ?? null,
-              status: row.status ?? null,
-            });
-          },
+        const presentationByUserId = new Map<string, { is_active_premium: boolean; accent_color: string | null }>(
+          (presentationResult.error ? [] : presentationResult.data ?? []).map((row: any) => [row.user_id, row]),
         );
-
-        const customizationByUserId = new Map<string, string | null>();
-        (customizationResult.error
-          ? []
-          : customizationResult.data ?? []
-        ).forEach((row: any) => {
-          customizationByUserId.set(row.user_id, row.accent_color ?? null);
-        });
 
         const profileByUserId = new Map<string, Profile>();
         (profileResult.data ?? []).forEach((profile: any) => {
-          const membership = membershipByUserId.get(profile.id);
-          const plan = membership?.plan ?? null;
-          const membershipStatus = membership?.status ?? null;
+          const presentation = presentationByUserId.get(profile.id);
+          const premium = presentation?.is_active_premium === true;
           profileByUserId.set(profile.id, {
             ...(profile as Profile),
-            membership_plan: plan,
-            membership_status: membershipStatus,
-            accent_color: customizationByUserId.get(profile.id) ?? null,
-            is_active_premium:
-              plan === "premium" && membershipStatus === "active",
+            accent_color: premium ? presentation?.accent_color ?? null : null,
+            is_active_premium: premium,
+            ...(!premium && profile.id !== effectiveMyUserId ? { instagram_handle: null, tiktok_handle: null, twitter_handle: null, snapchat_handle: null } : {}),
           });
         });
 
@@ -2220,19 +2215,15 @@ export default function MapScreen() {
       if (profileErrorRaw) {
         setProfileError(profileErrorRaw.message);
       } else if (!profileData) {
+        setSelectedProfile(null);
         setProfileError("No profile found for this user.");
       } else {
         const cached = profilesById[userId];
         const merged: Profile = {
           ...cached,
           ...profileData,
-          membership_plan: cached?.membership_plan ?? null,
-          membership_status: cached?.membership_status ?? null,
-          accent_color: cached?.accent_color ?? null,
-          is_active_premium:
-            cached?.is_active_premium ??
-            (cached?.membership_plan === "premium" &&
-              cached?.membership_status === "active"),
+          accent_color: profileData.accent_color ?? cached?.accent_color ?? null,
+          is_active_premium: profileData.is_active_premium ?? cached?.is_active_premium ?? false,
         };
         setSelectedProfile(merged);
         setProfileError(null);
@@ -2270,11 +2261,12 @@ export default function MapScreen() {
 
   useEffect(() => {
     const focusUserId = params.focusUserId;
-    if (typeof focusUserId !== "string" || focusUserId.length === 0) return;
-    if (focusUserId === selectedUserIdRef.current) return;
-
+    if (!focusUserId) { consumedUserFocusRef.current = null; return; }
+    if (!identityReady || typeof focusUserId !== "string" || consumedUserFocusRef.current === focusUserId) return;
+    consumedUserFocusRef.current = focusUserId;
+    router.setParams?.({ focusUserId: undefined });
     void handleMarkerPress(focusUserId);
-  }, [handleMarkerPress, params.focusUserId]);
+  }, [identityReady, handleMarkerPress, params.focusUserId, router]);
 
   const closeProfileCard = () => {
     selectedUserIdRef.current = null;
@@ -2476,6 +2468,9 @@ export default function MapScreen() {
     return (
       <View style={styles.center}>
         <Pressable
+          testID="open-auth"
+          accessibilityRole="button"
+          accessibilityLabel="Sign in or create account"
           onPress={() => router.navigate("/auth?redirectTo=/map")}
           style={({ pressed }) => [
             styles.friendBtn,
@@ -2489,32 +2484,11 @@ export default function MapScreen() {
     );
   }
 
-  const showBlockingLoader = !authed || hasPermission === null;
   const showLocationOverlay = hasPermission === true && locationPending &&
     !locationError && !currentUserLocation && (!gotFix || !myMarkerRendered);
   const hasMapContent = sourceLocations.length > 0 || meetMarkers.length > 0 || !!currentUserLocation;
   const showMapDataOverlay = mapDataLoading && !mapDataError;
   const mapNotice = mapDataError || meetRefreshError || locationError;
-
-  if (showBlockingLoader) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator size="large" />
-        <Text style={{ marginTop: 12 }}>Loading map…</Text>
-      </View>
-    );
-  }
-
-  if (hasPermission === false) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.mapNoticeText}>{locationError || "Location permission denied."}</Text>
-        <Pressable accessibilityRole="button" onPress={() => setLocationRetry((value) => value + 1)}>
-          <Text style={styles.mapNoticeAction}>Try again</Text>
-        </Pressable>
-      </View>
-    );
-  }
 
   const displayName =
     selectedProfile?.display_name?.trim() ||
@@ -2573,7 +2547,7 @@ export default function MapScreen() {
       label: string;
       icon: keyof typeof MaterialCommunityIcons.glyphMap;
       url: string;
-    } => Boolean(entry),
+    } => Boolean(entry) && selectedProfile?.is_active_premium === true,
   );
 
   return (
@@ -2723,7 +2697,10 @@ export default function MapScreen() {
                   : "Sandbox Premium is active. Meet visibility still follows account access.")}
             </Text>
             {locationError ? <Pressable accessibilityRole="button" onPress={() => setLocationRetry((value) => value + 1)}>
-              <Text style={styles.mapNoticeAction}>Retry GPS</Text>
+              <Text style={styles.mapNoticeAction}>{hasPermission === false ? "Try again" : "Retry GPS"}</Text>
+            </Pressable> : null}
+            {hasPermission === false ? <Pressable accessibilityRole="button" accessibilityLabel="Open location Settings" onPress={() => { void Linking.openSettings().catch(() => {}); }}>
+              <Text style={styles.mapNoticeAction}>Settings</Text>
             </Pressable> : null}
           </View>
         </View>
